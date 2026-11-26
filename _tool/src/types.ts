@@ -1,0 +1,138 @@
+/**
+ * 统一的数据结构定义。meta.json 的 schema 是脚本遍历与增量的唯一真相。
+ */
+
+/** 单个 release 资产的备份状态 */
+export interface AssetRecord {
+  /** 远程原始文件名 */
+  name: string;
+  /** 远程报告的大小（字节） */
+  size: number;
+  state: "ok" | "partial" | "error";
+  /** 远程 ETag，可用于弱校验 */
+  etag?: string | null;
+  /** 远程 digest（如 sha256:...），新 API 才有 */
+  digest?: string | null;
+  /** 本地记录的 sha256（--hash 时计算） */
+  sha256?: string | null;
+  /** 本地实际落盘大小 */
+  localSize?: number;
+  downloadedAt?: string;
+  error?: string;
+  /** 来源：普通 release 附件，或 GitHub 自动生成的源码归档 */
+  kind?: "asset" | "source-zip" | "source-tar";
+}
+
+/** 单个 release 的备份记录 */
+export interface ReleaseRecord {
+  /** 远程原始 tag，保留原样 */
+  tag: string;
+  /** 本地 release 子目录名（已做文件系统安全化） */
+  folder: string;
+  name?: string | null;
+  publishedAt?: string | null;
+  createdAt?: string | null;
+  prerelease?: boolean;
+  draft?: boolean;
+  /** release 说明文本的本地相对路径 */
+  notesFile?: string | null;
+  assets: AssetRecord[];
+  /** 远程是否仍存在该 release；false 表示作者已删除，本地保留 */
+  remote: boolean;
+}
+
+export type StageStatus = "ok" | "partial" | "error" | "absent" | "none" | "skipped";
+
+export interface CodeRecord {
+  status: StageStatus;
+  head?: string | null;
+  headDate?: string | null;
+  defaultBranch?: string | null;
+  branches?: number;
+  tags?: number;
+  /** git count-objects -v 的 size-pack，单位 KiB */
+  sizePackKb?: number;
+  lfs: { used: boolean; status: StageStatus; error?: string };
+  lastSyncAt?: string;
+  error?: string;
+}
+
+export interface SubmoduleRecord {
+  status: StageStatus;
+  count: number;
+  failed: string[];
+  lastSyncAt?: string;
+}
+
+export interface WikiRecord {
+  status: StageStatus;
+  head?: string | null;
+  sizePackKb?: number;
+  lastSyncAt?: string;
+  error?: string;
+}
+
+export interface ReleaseStageRecord {
+  status: StageStatus;
+  lastSyncAt?: string;
+  count: number;
+  items: ReleaseRecord[];
+  error?: string;
+}
+
+export interface SyncError {
+  at: string;
+  stage: string;
+  message: string;
+}
+
+/** 每个项目目录下的 meta.json */
+export interface ProjectMeta {
+  schemaVersion: number;
+  id: {
+    owner: string;
+    repo: string;
+    /** GitHub 数字 ID，用于防同名/改名错配 */
+    number: number | null;
+  };
+  url: {
+    html: string;
+    git: string;
+    wiki: string | null;
+  };
+  flags: {
+    archived: boolean;
+    fork: boolean;
+    private: boolean;
+    /** 确认远程已删除或无权限访问 */
+    gone: boolean;
+  };
+  about: {
+    description: string | null;
+    license: string | null;
+    stars: number | null;
+    topics: string[];
+    homepage: string | null;
+  };
+  timestamps: {
+    repoPushedAt: string | null;
+    repoUpdatedAt: string | null;
+    metaFetchedAt: string;
+    lastSyncAt: string | null;
+  };
+  code: CodeRecord;
+  submodules: SubmoduleRecord;
+  wiki: WikiRecord;
+  release: ReleaseStageRecord;
+  /** 最近 N 次 HEAD 变化，配合 refs/backup/* 防止旧提交被 gc */
+  headHistory?: { at: string; sha: string }[];
+  errors: SyncError[];
+}
+
+/** 清单里的一行 / 扫描到的一个目标 */
+export interface Target {
+  owner: string;
+  repo: string;
+  fromReposFile: boolean;
+  fromScan: boolean;
+}

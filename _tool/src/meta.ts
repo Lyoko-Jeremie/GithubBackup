@@ -1,0 +1,191 @@
+/**
+ * meta.json 的读写与扫描。
+ * meta.json 是唯一真相：脚本靠它判断项目是否已备份、上次同步到哪。
+ */
+
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { GhRepo } from "./github.ts";
+import type { ProjectMeta, Target } from "./types.ts";
+
+export const SCHEMA_VERSION = 1;
+export const META_FILENAME = "meta.json";
+
+export function metaPath(projectDir: string): string {
+  return join(projectDir, META_FILENAME);
+}
+
+export function readMeta(projectDir: string): ProjectMeta | null {
+  const file = metaPath(projectDir);
+  if (!existsSync(file)) return null;
+  try {
+    const raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+    const data = JSON.parse(raw) as ProjectMeta;
+    if (!data || typeof data !== "object" || !data.id?.owner || !data.id?.repo) {
+      throw new Error("缺少 id.owner / id.repo");
+    }
+    return normalizeMeta(data);
+  } catch (err) {
+    throw new Error(`读取 ${file} 失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** 补齐老版本/手工编辑缺失的字段，避免后续代码到处判空 */
+function normalizeMeta(m: ProjectMeta): ProjectMeta {
+  m.schemaVersion = m.schemaVersion ?? SCHEMA_VERSION;
+  m.id.number = m.id.number ?? null;
+  m.url = m.url ?? { html: "", git: "", wiki: null };
+  m.flags = m.flags ?? { archived: false, fork: false, private: false, gone: false };
+  m.about = m.about ?? { description: null, license: null, stars: null, topics: [], homepage: null };
+  m.timestamps = m.timestamps ?? {
+    repoPushedAt: null,
+    repoUpdatedAt: null,
+    metaFetchedAt: new Date().toISOString(),
+    lastSyncAt: null,
+  };
+  m.code = m.code ?? { status: "none", lfs: { used: false, status: "none" } };
+  m.code.lfs = m.code.lfs ?? { used: false, status: "none" };
+  m.submodules = m.submodules ?? { status: "none", count: 0, failed: [] };
+  m.wiki = m.wiki ?? { status: "none" };
+  m.release = m.release ?? { status: "none", count: 0, items: [] };
+  m.errors = m.errors ?? [];
+  return m;
+}
+
+export function writeMeta(projectDir: string, meta: ProjectMeta): void {
+  const file = metaPath(projectDir);
+  const tmp = `${file}.tmp`;
+  const text = JSON.stringify(meta, null, 2) + "\n";
+  Bun.write(tmp, text);
+  // Windows 上 rename 不能覆盖已存在文件，先删再改名
+  rmSync(file, { force: true });
+  renameSync(tmp, file);
+}
+
+export async function writeMetaAsync(projectDir: string, meta: ProjectMeta): Promise<void> {
+  const file = metaPath(projectDir);
+  const tmp = `${file}.tmp`;
+  const text = JSON.stringify(meta, null, 2) + "\n";
+  await Bun.write(tmp, text);
+  rmSync(file, { force: true });
+  renameSync(tmp, file);
+}
+
+export function defaultMeta(owner: string, repo: string, info?: GhRepo): ProjectMeta {
+  const now = new Date().toISOString();
+  const wikiUrl = info ? `${info.clone_url.replace(/\.git$/, "")}.wiki.git` : null;
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    id: { owner, repo, number: info?.id ?? null },
+    url: {
+      html: info?.html_url ?? `https://github.com/${owner}/${repo}`,
+      git: info?.clone_url ?? `https://github.com/${owner}/${repo}.git`,
+      wiki: wikiUrl,
+    },
+    flags: {
+      archived: info?.archived ?? false,
+      fork: info?.fork ?? false,
+      private: info?.private ?? false,
+      gone: false,
+    },
+    about: {
+      description: info?.description ?? null,
+      license: info?.license?.spdx_id ?? null,
+      stars: info?.stargazers_count ?? null,
+      topics: info?.topics ?? [],
+      homepage: info?.homepage ?? null,
+    },
+    timestamps: {
+      repoPushedAt: info?.pushed_at ?? null,
+      repoUpdatedAt: info?.updated_at ?? null,
+      metaFetchedAt: now,
+      lastSyncAt: null,
+    },
+    code: { status: "none", lfs: { used: false, status: "none" } },
+    submodules: { status: "none", count: 0, failed: [] },
+    wiki: { status: "none" },
+    release: { status: "none", count: 0, items: [] },
+    headHistory: [],
+    errors: [],
+  };
+}
+
+/** 用 API 返回刷新元信息（保留同步阶段记录） */
+export function applyRepoInfo(meta: ProjectMeta, info: GhRepo): void {
+  meta.id.number = info.id;
+  meta.url.html = info.html_url;
+  meta.url.git = info.clone_url;
+  meta.url.wiki = `${info.clone_url.replace(/\.git$/, "")}.wiki.git`;
+  meta.flags.archived = info.archived;
+  meta.flags.fork = info.fork;
+  meta.flags.private = info.private;
+  meta.flags.gone = false;
+  meta.about.description = info.description;
+  meta.about.license = info.license?.spdx_id ?? null;
+  meta.about.stars = info.stargazers_count;
+  meta.about.topics = info.topics ?? [];
+  meta.about.homepage = info.homepage;
+  meta.timestamps.repoPushedAt = info.pushed_at;
+  meta.timestamps.repoUpdatedAt = info.updated_at;
+  meta.timestamps.metaFetchedAt = new Date().toISOString();
+}
+
+/** 扫描根目录下所有含 meta.json 的项目目录 */
+export function findProjectDirs(rootDir: string): string[] {
+  if (!existsSync(rootDir)) return [];
+  const result: string[] = [];
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith(".")) continue;
+    const dir = join(rootDir, entry.name);
+    if (existsSync(metaPath(dir))) result.push(dir);
+  }
+  return result;
+}
+
+/** 从已备份目录恢复出目标列表 */
+export function targetsFromScan(rootDir: string): Target[] {
+  const targets: Target[] = [];
+  for (const dir of findProjectDirs(rootDir)) {
+    try {
+      const meta = readMeta(dir);
+      if (!meta) continue;
+      targets.push({
+        owner: meta.id.owner,
+        repo: meta.id.repo,
+        fromReposFile: false,
+        fromScan: true,
+      });
+    } catch {
+      /* 损坏的 meta 由 sync 报错 */
+    }
+  }
+  return targets;
+}
+
+/** 解析 repos.txt：支持空行、# 注释、owner/repo 或完整 URL */
+export function parseReposFile(file: string): Target[] {
+  if (!existsSync(file)) return [];
+  const text = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+  const targets: Target[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    let owner: string;
+    let repo: string;
+    const urlMatch = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/.exec(line);
+    if (urlMatch) {
+      owner = urlMatch[1];
+      repo = urlMatch[2];
+    } else if (line.includes("/")) {
+      const parts = line.split("/").filter(Boolean);
+      if (parts.length !== 2) continue;
+      owner = parts[0];
+      repo = parts[1];
+    } else {
+      continue;
+    }
+    targets.push({ owner, repo, fromReposFile: true, fromScan: false });
+  }
+  return targets;
+}

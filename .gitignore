@@ -1,0 +1,15 @@
+# 被备份的项目：由 sync 脚本管理，不进本仓库
+*___*/
+
+# 凭证
+GH_TOKEN.txt
+GH_TOKEN
+
+# 记忆库（不属于工具本身）
+.dsh-meow/
+
+# 运行时产物
+_tool/logs/
+_tool/node_modules/
+*.part
+*.tmp

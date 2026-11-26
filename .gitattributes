@@ -1,0 +1,8 @@
+# 统一换行符：批处理必须 CRLF，其余按 LF 存储
+* text=auto
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ts text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+repos.txt text eol=lf

@@ -1,0 +1,17 @@
+# GitHub 抢救性备份清单
+# 每行一个目标，格式：owner/repo 或 https://github.com/owner/repo
+# 空行和 # 开头的行会被忽略。
+
+# 示例（取消注释即可启用）：
+# yt-dlp/yt-dlp
+# junegunn/fzf
+
+# 端到端验证样例（跑通后可删除这一行）
+jqlang/jq
+
+# 实际备份目标
+avatarmanz/victory-7900xtx
+fablinoo/kelvaroq
+uiliannn/vitoriabr
+pastiijay/klbf-lab
+trojan-gfw/trojan

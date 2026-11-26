@@ -1,0 +1,18 @@
+{
+  "name": "github-backup",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "抢救性备份 GitHub 仓库（code / wiki / release）",
+  "scripts": {
+    "sync": "bun run src/index.ts sync",
+    "new": "bun run src/index.ts new",
+    "list": "bun run src/index.ts list",
+    "verify": "bun run src/index.ts verify",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.12",
+    "typescript": "^5.9.0"
+  }
+}
