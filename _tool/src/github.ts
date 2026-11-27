@@ -207,7 +207,7 @@ export class GitHub {
 export interface DownloadOptions {
   token: string | null;
   retries: number;
-  /** 下载完成后计算 sha256（较慢，仅 --hash 时开启） */
+  /** 下载完成后计算 sha256（默认开启，--no-hash 关闭） */
   hash: boolean;
   /** 期望 sha256（来自 release asset 的 digest 字段），用于比对 */
   expectedSha256?: string | null;
@@ -255,17 +255,38 @@ export async function downloadFile(
   opts: DownloadOptions,
 ): Promise<DownloadResult> {
   const tmp = `${dest}.part`;
+
+  /**
+   * 落地：只有大小和（可选的）sha256 都通过后才把 .part 改名为正式文件。
+   * 断点续传的“.part 恰好已完整”捷径也走这里，避免绕过校验。
+   */
+  const finalize = async (): Promise<DownloadResult> => {
+    const localSize = statSync(tmp).size;
+    if (expectedSize > 0 && localSize !== expectedSize) {
+      throw new Error(`大小不符：期望 ${expectedSize}，实际 ${localSize}`);
+    }
+    let sha: string | null = null;
+    if (opts.hash) {
+      sha = await sha256File(tmp);
+      if (opts.expectedSha256 && sha.toLowerCase() !== opts.expectedSha256.toLowerCase()) {
+        // 内容确实是坏的：丢掉残片，让下一轮从头下载
+        rmSync(tmp, { force: true });
+        throw new Error(`sha256 不符：期望 ${opts.expectedSha256}，实际 ${sha}`);
+      }
+    }
+    rmSync(dest, { force: true });
+    renameSync(tmp, dest);
+    return { localSize, sha256: sha };
+  };
+
   let start = 0;
   if (existsSync(tmp)) start = statSync(tmp).size;
   if (start > expectedSize && expectedSize > 0) {
     rmSync(tmp, { force: true });
     start = 0;
   }
-  if (expectedSize > 0 && start === expectedSize) {
-    rmSync(dest, { force: true });
-    renameSync(tmp, dest);
-    return { localSize: expectedSize, sha256: null };
-  }
+  // .part 已与远程大小一致：通常是上次校验前被中断，仍需走 finalize 补校验
+  if (expectedSize > 0 && start === expectedSize) return await finalize();
 
   let lastError: Error | null = null;
 
@@ -282,11 +303,7 @@ export async function downloadFile(
 
       if (resp.status === 416) {
         // Range 越界：说明已下载完整
-        if (expectedSize > 0 && start === expectedSize) {
-          rmSync(dest, { force: true });
-          renameSync(tmp, dest);
-          return { localSize: start, sha256: null };
-        }
+        if (expectedSize > 0 && start === expectedSize) return await finalize();
         rmSync(tmp, { force: true });
         start = 0;
         throw new Error("HTTP 416，重置后重试");
@@ -317,21 +334,7 @@ export async function downloadFile(
 
       await pipeline(nodeStream, file);
 
-      const localSize = statSync(tmp).size;
-      if (expectedSize > 0 && localSize !== expectedSize) {
-        throw new Error(`大小不符：期望 ${expectedSize}，实际 ${localSize}`);
-      }
-      rmSync(dest, { force: true });
-      renameSync(tmp, dest);
-
-      let sha: string | null = null;
-      if (opts.hash) {
-        sha = await sha256File(dest);
-        if (opts.expectedSha256 && sha.toLowerCase() !== opts.expectedSha256.toLowerCase()) {
-          throw new Error(`sha256 不符：期望 ${opts.expectedSha256}，实际 ${sha}`);
-        }
-      }
-      return { localSize, sha256: sha };
+      return await finalize();
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
       if (attempt < opts.retries) {

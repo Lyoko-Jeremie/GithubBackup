@@ -12,8 +12,10 @@ import {
   detectDefaultBranch,
   fetchRepo,
   getHead,
+  git,
   inspectRepo,
   pinHead,
+  repoGitArgs,
   syncLfs,
   syncSubmodules,
   toCodeRecord,
@@ -30,14 +32,14 @@ import {
   targetsFromScan,
   writeMetaAsync,
 } from "./meta.ts";
-import { projectFolderName, sanitizeSegment } from "./paths.ts";
+import { sanitizeSegment } from "./paths.ts";
 import { syncReleases } from "./release.ts";
+import { parseSource, sourceFolderName, sourceKey, sourceLabel } from "./source.ts";
 import type { ProjectMeta, SyncError, Target } from "./types.ts";
 import { syncWiki } from "./wiki.ts";
 
 interface SyncResult {
-  owner: string;
-  repo: string;
+  label: string;
   status: "ok" | "partial" | "error" | "gone";
   messages: string[];
   releases: number;
@@ -58,21 +60,17 @@ async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promis
   await Promise.all(runners);
 }
 
-function parseOnlyArg(s: string): { owner: string; repo: string } | null {
-  const cleaned = s
-    .trim()
-    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
-    .replace(/\.git$/i, "")
-    .replace(/\/+$/, "");
-  const parts = cleaned.split("/").filter(Boolean);
-  if (parts.length !== 2) return null;
-  return { owner: parts[0], repo: parts[1] };
+/** 把 --only 参数解析成目标身份（支持 GitHub 简写与任意 git URL） */
+function parseOnlyArg(s: string): Target | null {
+  const src = parseSource(s);
+  if (!src) return null;
+  return { ...src, fromReposFile: false, fromScan: false };
 }
 
 function loadTargets(cfg: Config): Target[] {
   const map = new Map<string, Target>();
   const put = (t: Target): void => {
-    const key = `${t.owner}/${t.repo}`.toLowerCase();
+    const key = sourceKey(t);
     const existing = map.get(key);
     if (existing) {
       existing.fromReposFile ||= t.fromReposFile;
@@ -84,22 +82,21 @@ function loadTargets(cfg: Config): Target[] {
 
   for (const t of targetsFromScan(cfg.rootDir)) put(t);
   for (const t of parseReposFile(cfg.reposFile)) put(t);
+
+  const onlyKeys = new Set<string>();
   for (const raw of cfg.only) {
     const parsed = parseOnlyArg(raw);
-    if (parsed) put({ owner: parsed.owner, repo: parsed.repo, fromReposFile: false, fromScan: false });
-    else log.warn(`--only 参数无法解析为 owner/repo：${raw}`);
+    if (parsed) {
+      onlyKeys.add(sourceKey(parsed));
+      put(parsed);
+    } else {
+      log.warn(`--only 参数无法解析为 GitHub 项目或 git URL：${raw}`);
+    }
   }
 
   let list = [...map.values()];
-  if (cfg.only.length > 0) {
-    const only = new Set<string>();
-    for (const raw of cfg.only) {
-      const parsed = parseOnlyArg(raw);
-      if (parsed) only.add(`${parsed.owner}/${parsed.repo}`.toLowerCase());
-    }
-    list = list.filter((t) => only.has(`${t.owner}/${t.repo}`.toLowerCase()));
-  }
-  return list.sort((a, b) => `${a.owner}/${a.repo}`.localeCompare(`${b.owner}/${b.repo}`));
+  if (onlyKeys.size > 0) list = list.filter((t) => onlyKeys.has(sourceKey(t)));
+  return list.sort((a, b) => sourceKey(a).localeCompare(sourceKey(b)));
 }
 
 function computeBytes(meta: ProjectMeta): { code: number; release: number } {
@@ -125,9 +122,9 @@ function formatBytes(n: number): string {
 
 async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncResult> {
   const now = () => new Date().toISOString();
+  const label = sourceLabel(target);
   const result: SyncResult = {
-    owner: target.owner,
-    repo: target.repo,
+    label,
     status: "ok",
     messages: [],
     releases: 0,
@@ -135,7 +132,7 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
     releaseBytes: 0,
   };
 
-  let projectDir = join(cfg.rootDir, projectFolderName(target.owner, target.repo));
+  let projectDir = join(cfg.rootDir, sourceFolderName(target));
   let meta: ProjectMeta | null = existsSync(metaPath(projectDir)) ? readMeta(projectDir) : null;
 
   if (!meta && existsSync(projectDir) && readdirSync(projectDir).length > 0 && !cfg.force) {
@@ -144,54 +141,77 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
 
   let repoInfo: GhRepo | null = null;
   let apiError: Error | null = null;
-  try {
-    repoInfo = await gh.getRepo(target.owner, target.repo);
-  } catch (err) {
-    apiError = err instanceof Error ? err : new Error(String(err));
-  }
+  let notFound = false;
 
-  // 用 API 返回的规范大小写修正目录名
-  if (repoInfo) {
-    const canonical = join(cfg.rootDir, projectFolderName(repoInfo.owner.login, repoInfo.name));
-    if (canonical !== projectDir) {
-      if (existsSync(metaPath(canonical))) {
-        projectDir = canonical;
-        meta = readMeta(projectDir);
-      } else if (!meta) {
-        projectDir = canonical;
-      } else {
-        log.warn(`目录名与远程大小写不一致，保留现有目录：${projectDir}`);
+  if (target.kind === "github") {
+    try {
+      repoInfo = await gh.getRepo(target.owner, target.repo);
+    } catch (err) {
+      apiError = err instanceof Error ? err : new Error(String(err));
+    }
+    notFound = apiError instanceof NotFoundError;
+
+    // 用 API 返回的规范大小写修正目录名
+    if (repoInfo) {
+      const canonical = join(
+        cfg.rootDir,
+        sourceFolderName({
+          kind: "github",
+          host: "github.com",
+          path: `${repoInfo.owner.login}/${repoInfo.name}`,
+          owner: repoInfo.owner.login,
+          repo: repoInfo.name,
+        }),
+      );
+      if (canonical !== projectDir) {
+        if (existsSync(metaPath(canonical))) {
+          projectDir = canonical;
+          meta = readMeta(projectDir);
+        } else if (!meta) {
+          projectDir = canonical;
+        } else {
+          log.warn(`目录名与远程大小写不一致，保留现有目录：${projectDir}`);
+        }
       }
     }
-  }
 
-  const notFound = apiError instanceof NotFoundError;
-  if (!repoInfo) {
-    if (meta) {
-      if (notFound) {
-        meta.flags.gone = true;
-        meta.errors = [{ at: now(), stage: "api", message: "仓库不存在或无权访问（可能已删除/转私有）" }];
-        await writeMetaAsync(projectDir, meta);
-        log.warn("仓库已不可访问，保留现有备份，不再更新");
-        return { ...result, status: "gone", messages: ["仓库已不可访问（404）"] };
+    if (!repoInfo) {
+      if (meta) {
+        if (notFound) {
+          meta.flags.gone = true;
+          meta.errors = [{ at: now(), stage: "api", message: "仓库不存在或无权访问（可能已删除/转私有）" }];
+          await writeMetaAsync(projectDir, meta);
+          log.warn("仓库已不可访问，保留现有备份，不再更新");
+          return { ...result, status: "gone", messages: ["仓库已不可访问（404）"] };
+        }
+        log.warn(`API 获取失败，使用本地 meta 继续更新：${apiError?.message}`);
+      } else {
+        throw new Error(`无法获取仓库信息：${apiError?.message}`);
       }
-      log.warn(`API 获取失败，使用本地 meta 继续更新：${apiError?.message}`);
-    } else {
-      throw new Error(`无法获取仓库信息：${apiError?.message}`);
     }
   }
 
   if (cfg.dryRun) {
-    log.info(`[dry-run] 将同步 ${target.owner}/${target.repo} → ${projectDir}`);
+    log.info(`[dry-run] 将同步 ${label} → ${projectDir}`);
     return { ...result, status: "ok", messages: [] };
   }
 
-  if (!meta) meta = defaultMeta(target.owner, target.repo, repoInfo ?? undefined);
+  if (!meta) meta = defaultMeta(target, repoInfo ?? undefined);
   if (repoInfo) applyRepoInfo(meta, repoInfo);
+  // 非 GitHub 来源：没有平台 API，身份与 clone 地址以清单为准
+  if (target.kind === "git") {
+    meta.id.kind = "git";
+    meta.id.host = target.host;
+    meta.id.path = target.path;
+    meta.url.git = target.gitUrl;
+    meta.url.wiki = null;
+  }
   mkdirSync(projectDir, { recursive: true });
 
   const errors: SyncError[] = [];
   if (apiError && !notFound) errors.push({ at: now(), stage: "api", message: apiError.message });
+  // GitHub token 只用于 GitHub：避免把它发给第三方 git 主机
+  const gitToken = target.kind === "github" ? cfg.token : null;
 
   // ---------- code ----------
   if (cfg.includeCode) {
@@ -199,20 +219,32 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
     try {
       const hasGit = existsSync(join(codeDir, ".git"));
       const oldHead = hasGit ? await getHead(codeDir) : null;
+      const cloneUrl = meta.url.git || target.gitUrl;
 
       if (!hasGit) {
         log.info("克隆代码仓库（含全部历史与分支）…");
-        await cloneRepo(codeDir, meta.url.git, { projectDir, token: cfg.token });
+        await cloneRepo(codeDir, cloneUrl, { projectDir, token: gitToken });
       } else {
         log.info("更新代码仓库…");
-        await fetchRepo(codeDir, { token: cfg.token, withPrs: cfg.withPrs });
+        await fetchRepo(codeDir, {
+          token: gitToken,
+          withPrs: cfg.withPrs && target.kind === "github",
+        });
+      }
+
+      // 非 GitHub 没有平台 API，用 remote set-head 让 origin/HEAD 跟随远程默认分支
+      if (target.kind === "git" && hasGit) {
+        const setHead = await git(["remote", "set-head", "origin", "--auto"], { cwd: codeDir });
+        if (setHead.code !== 0) log.debug(`remote set-head 失败（忽略）：${setHead.stderr.trim()}`);
       }
 
       const branch =
-        repoInfo?.default_branch ?? meta.code.defaultBranch ?? (await detectDefaultBranch(codeDir));
+        repoInfo?.default_branch ??
+        (await detectDefaultBranch(codeDir)) ??
+        meta.code.defaultBranch;
       let checkoutOk = true;
       if (branch) {
-        const co = await checkoutBranch(codeDir, branch, cfg.token);
+        const co = await checkoutBranch(codeDir, branch, gitToken);
         if (!co.ok) {
           checkoutOk = false;
           errors.push({
@@ -228,7 +260,7 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
       }
 
       log.info("更新 submodule…");
-      const sub = await syncSubmodules(codeDir, cfg.token);
+      const sub = await syncSubmodules(codeDir, gitToken);
       const lfs = cfg.includeLfs
         ? await syncLfs(codeDir)
         : { used: false, status: "skipped" as const };
@@ -264,8 +296,8 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
     }
   }
 
-  // ---------- wiki ----------
-  if (cfg.includeWiki) {
+  // ---------- wiki（仅 GitHub：wiki 是 github.com 的 <repo>.wiki.git 约定） ----------
+  if (cfg.includeWiki && target.kind === "github") {
     const wikiUrl = meta.url.wiki ?? `${meta.url.git.replace(/\.git$/, "")}.wiki.git`;
     meta.url.wiki = wikiUrl;
     meta.wiki = await syncWiki({ projectDir, wikiUrl, token: cfg.token, dryRun: cfg.dryRun });
@@ -280,8 +312,8 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
     }
   }
 
-  // ---------- release ----------
-  if (cfg.includeRelease) {
+  // ---------- release（仅 GitHub：其他来源没有统一的 release API） ----------
+  if (cfg.includeRelease && target.kind === "github") {
     log.info("同步 release…");
     meta.release = await syncReleases({
       projectDir,
@@ -292,7 +324,6 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
       isPrivate: meta.flags.private,
       retries: cfg.retries,
       assetConcurrency: cfg.assetConcurrency,
-      hash: cfg.hashAssets,
       includeDrafts: cfg.includeDrafts,
       dryRun: cfg.dryRun,
       prev: meta.release,
@@ -324,11 +355,9 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   let targets = loadTargets(cfg);
   if (onlyNew) {
     // “已备份” = 根目录下存在 meta.json（findProjectDirs 只收录这类目录）
-    const backed = new Set(
-      targetsFromScan(cfg.rootDir).map((t) => `${t.owner}/${t.repo}`.toLowerCase()),
-    );
+    const backed = new Set(targetsFromScan(cfg.rootDir).map((t) => sourceKey(t)));
     const total = targets.length;
-    targets = targets.filter((t) => !backed.has(`${t.owner}/${t.repo}`.toLowerCase()));
+    targets = targets.filter((t) => !backed.has(sourceKey(t)));
     if (total > 0) log.info(`候选 ${total} 个，已备份跳过 ${total - targets.length} 个，本次处理 ${targets.length} 个新项目`);
   }
   if (!cfg.token) {
@@ -339,7 +368,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
       log.ok("repos.txt 中的项目都已备份，没有新项目需要处理。");
       return;
     }
-    log.warn(`没有可同步的目标。请在 ${cfg.reposFile} 中按每行 owner/repo 填写，或用 --only 指定。`);
+    log.warn(`没有可同步的目标。请在 ${cfg.reposFile} 中按每行 owner/repo 或 git URL 填写，或用 --only 指定。`);
     return;
   }
 
@@ -348,19 +377,20 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   const results: SyncResult[] = [];
 
   await runPool(targets, cfg.concurrency, async (target) => {
-    log.section(`${target.owner}/${target.repo}`);
+    const label = sourceLabel(target);
+    log.section(label);
+    if (target.kind === "git") log.info("非 GitHub 来源：只备份 git 仓库代码");
     try {
       const r = await syncOne(cfg, gh, target);
       results.push(r);
-      if (r.status === "ok") log.ok(`${target.owner}/${target.repo} 同步完成`);
-      else if (r.status === "gone") log.warn(`${target.owner}/${target.repo} 已不可访问`);
-      else log.warn(`${target.owner}/${target.repo} 完成但有 ${r.messages.length} 个问题`);
+      if (r.status === "ok") log.ok(`${label} 同步完成`);
+      else if (r.status === "gone") log.warn(`${label} 已不可访问`);
+      else log.warn(`${label} 完成但有 ${r.messages.length} 个问题`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      log.error(`${target.owner}/${target.repo} 同步失败：${msg}`);
+      log.error(`${label} 同步失败：${msg}`);
       results.push({
-        owner: target.owner,
-        repo: target.repo,
+        label,
         status: "error",
         messages: [msg],
         releases: 0,
@@ -379,7 +409,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   log.info(`项目：${results.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}）`);
   log.info(`release：${releaseCount} 个，代码 ${formatBytes(codeBytes)}，资产 ${formatBytes(releaseBytes)}`);
   for (const r of results.filter((x) => x.messages.length > 0)) {
-    log.warn(`${r.owner}/${r.repo}: ${r.messages.join("；")}`);
+    log.warn(`${r.label}: ${r.messages.join("；")}`);
   }
 
   if (count("error") > 0) process.exitCode = 1;
@@ -399,27 +429,25 @@ async function cmdList(cfg: Config): Promise<void> {
   const rows: string[][] = [];
   let totalCode = 0;
   let totalRelease = 0;
+  const onlyKeys = new Set(
+    cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
+  );
 
   for (const dir of dirs) {
     let meta: ProjectMeta;
     try {
       meta = readMeta(dir)!;
     } catch (err) {
-      rows.push([dir, "meta 损坏", String(err), "", "", ""]);
+      rows.push([dir, "meta 损坏", String(err), "", "", "", ""]);
       continue;
     }
-    if (cfg.only.length > 0) {
-      const key = `${meta.id.owner}/${meta.id.repo}`.toLowerCase();
-      const only = new Set(
-        cfg.only.map((s) => parseOnlyArg(s)).filter(Boolean).map((p) => `${p!.owner}/${p!.repo}`.toLowerCase()),
-      );
-      if (!only.has(key)) continue;
-    }
+    if (onlyKeys.size > 0 && !onlyKeys.has(sourceKey({ host: meta.id.host, path: meta.id.path }))) continue;
     const bytes = computeBytes(meta);
     totalCode += bytes.code;
     totalRelease += bytes.release;
     rows.push([
-      `${meta.id.owner}/${meta.id.repo}`,
+      sourceLabel(meta.id),
+      meta.id.kind === "github" ? "GitHub" : "git",
       meta.code.status === "ok" ? (meta.code.head ?? "-").slice(0, 8) : meta.code.status,
       meta.wiki.status,
       String(meta.release.count),
@@ -428,7 +456,7 @@ async function cmdList(cfg: Config): Promise<void> {
     ]);
   }
 
-  const headers = ["项目", "code", "wiki", "release", "大小", "最后同步"];
+  const headers = ["项目", "来源", "code", "wiki", "release", "大小", "最后同步"];
   const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
   const line = (cells: string[]): string => cells.map((c, i) => c.padEnd(widths[i])).join("  ");
   console.log(line(headers));
@@ -437,68 +465,222 @@ async function cmdList(cfg: Config): Promise<void> {
   console.log(`\n合计：代码 ${formatBytes(totalCode)}，release 资产 ${formatBytes(totalRelease)}`);
 }
 
+interface VerifyContext {
+  issues: string[];
+  warnings: string[];
+  assets: number;
+  hashed: number;
+  noBaseline: number;
+}
+
+/** 校验一个 git 仓库：.git 存在且可识别、HEAD 与记录一致、对象库 fsck */
+async function verifyGitRepo(
+  label: string,
+  repoDir: string,
+  expectHead: string | null | undefined,
+  cfg: Config,
+  ctx: VerifyContext,
+): Promise<void> {
+  if (!existsSync(join(repoDir, ".git"))) {
+    ctx.issues.push(`${label}: 目录缺失或不是 git 仓库（${repoDir}）`);
+    return;
+  }
+  const bound = repoGitArgs(repoDir);
+  // 先确认 .git 能被 git 识别：损坏的 .git 会让 git 向上发现到父级仓库
+  const probe = await git([...bound, "rev-parse", "--git-dir"], { cwd: repoDir });
+  if (probe.code !== 0) {
+    const detail = `${probe.stderr}${probe.stdout}`.trim().split(/\r?\n/)[0] ?? "";
+    ctx.issues.push(`${label}: .git 已损坏，git 无法识别（${detail || `exit ${probe.code}`}）`);
+    return;
+  }
+  const headR = await git([...bound, "rev-parse", "HEAD"], { cwd: repoDir });
+  const head = headR.code === 0 ? headR.stdout.trim() || null : null;
+  if (!head) {
+    ctx.issues.push(`${label}: 读不到 HEAD（空仓库或引用损坏）`);
+  } else if (expectHead && head !== expectHead) {
+    ctx.issues.push(`${label}: HEAD 与记录不一致（本地 ${head.slice(0, 8)}，记录 ${expectHead.slice(0, 8)}）`);
+  }
+  if (!cfg.fsck) return;
+  const r = await git(
+    [...bound, "fsck", "--no-dangling", "--no-progress", cfg.deep ? "--full" : "--connectivity-only"],
+    { cwd: repoDir, timeoutMs: cfg.deep ? 600_000 : 120_000 },
+  );
+  const out = `${r.stdout}\n${r.stderr}`.trim();
+  if (r.code !== 0) {
+    ctx.issues.push(
+      `${label}: git fsck 失败（exit ${r.code}）${out ? `：${out.split(/\r?\n/).slice(0, 3).join(" | ")}` : ""}`,
+    );
+  } else if (out) {
+    ctx.issues.push(`${label}: git fsck 报告异常：${out.split(/\r?\n/).slice(0, 3).join(" | ")}`);
+  }
+}
+
+/** 深度校验 code：工作区缺失文件、submodule、LFS 对象 */
+async function verifyDeepCode(
+  name: string,
+  codeDir: string,
+  meta: ProjectMeta,
+  ctx: VerifyContext,
+): Promise<void> {
+  const bound = repoGitArgs(codeDir);
+  const deleted = await git([...bound, "ls-files", "--deleted"], { cwd: codeDir });
+  if (deleted.code === 0) {
+    const files = deleted.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (files.length > 0) {
+      const msg = `${name}: 工作区有 ${files.length} 个 index 中的文件未落盘（如 ${files[0]}）`;
+      // partial 本来就是“因 Windows 文件名限制未完整检出”的已知状态
+      if (meta.code.status === "ok") ctx.issues.push(msg);
+      else ctx.warnings.push(`${msg}，记录状态为 ${meta.code.status}`);
+    }
+  }
+
+  if ((meta.submodules?.count ?? 0) > 0) {
+    const sub = await git([...bound, "submodule", "status", "--recursive"], { cwd: codeDir });
+    if (sub.code !== 0) {
+      ctx.issues.push(`${name}: git submodule status 失败：${(sub.stderr || sub.stdout).trim().slice(0, 200)}`);
+    } else {
+      const missing = sub.stdout.split(/\r?\n/).filter((l) => l.trimStart().startsWith("-"));
+      if (missing.length > 0) ctx.issues.push(`${name}: ${missing.length} 个 submodule 尚未初始化`);
+    }
+  }
+
+  if (meta.code.lfs?.used) {
+    const lfs = await git([...bound, "lfs", "fsck"], { cwd: codeDir });
+    const out = `${lfs.stdout}${lfs.stderr}`.trim();
+    if (lfs.code === 129 || /not a git command/i.test(out)) {
+      ctx.warnings.push(`${name}: git-lfs 不可用，跳过 LFS 对象校验`);
+    } else if (lfs.code !== 0) {
+      ctx.issues.push(`${name}: git lfs fsck 失败：${out.split(/\r?\n/).slice(0, 3).join(" | ")}`);
+    }
+  }
+}
+
+/** 校验 release：目录/说明/资产存在性、大小、sha256、未记录的额外文件 */
+async function verifyRelease(
+  projectDir: string,
+  name: string,
+  meta: ProjectMeta,
+  cfg: Config,
+  ctx: VerifyContext,
+): Promise<void> {
+  const releaseDir = join(projectDir, "release");
+  if (!existsSync(releaseDir)) {
+    if ((meta.release.items?.length ?? 0) > 0) ctx.issues.push(`${name}: release 目录缺失`);
+    return;
+  }
+
+  for (const item of meta.release.items ?? []) {
+    const itemDir = join(releaseDir, item.folder);
+    const recorded = new Set((item.assets ?? []).map((a) => sanitizeSegment(a.name)));
+
+    if (!existsSync(itemDir)) {
+      if ((item.assets?.length ?? 0) > 0) ctx.issues.push(`${name}: release 目录缺失 ${item.tag}（${item.folder}）`);
+      continue;
+    }
+    if (item.notesFile) {
+      if (!existsSync(join(releaseDir, item.notesFile))) {
+        ctx.issues.push(`${name}: 缺少 release 说明 ${item.tag}/${item.notesFile}`);
+      }
+    }
+
+    for (const asset of item.assets ?? []) {
+      const file = join(itemDir, sanitizeSegment(asset.name));
+      if (asset.state !== "ok") {
+        ctx.issues.push(
+          `${name}: 记录状态不是 ok：${item.tag}/${asset.name}（${asset.state}${asset.error ? `：${asset.error}` : ""}）`,
+        );
+      }
+      if (!existsSync(file)) {
+        ctx.issues.push(`${name}: 缺少 release 文件 ${item.tag}/${asset.name}`);
+        continue;
+      }
+      const size = statSync(file).size;
+      // 源码归档的早期记录 size=0，用 localSize 兜底
+      const expected = asset.size > 0 ? asset.size : (asset.localSize ?? asset.size);
+      if (size !== expected) {
+        ctx.issues.push(`${name}: 大小不符 ${item.tag}/${asset.name}（本地 ${size}，记录 ${expected}）`);
+        continue;
+      }
+      ctx.assets++;
+      if (!cfg.hashAssets) continue;
+      const baseline = parseDigest(asset.digest ?? null) ?? asset.sha256 ?? null;
+      if (!baseline) {
+        ctx.noBaseline++;
+        continue;
+      }
+      ctx.hashed++;
+      const actual = await sha256File(file);
+      if (actual !== baseline.toLowerCase()) {
+        ctx.issues.push(
+          `${name}: sha256 不符 ${item.tag}/${asset.name}（本地 ${actual.slice(0, 12)}…，记录 ${baseline.slice(0, 12)}…）`,
+        );
+      }
+    }
+
+    for (const entry of readdirSync(itemDir)) {
+      if (entry.endsWith(".part")) ctx.warnings.push(`${name}: 未完成的下载片段 ${item.tag}/${entry}`);
+      else if (!recorded.has(entry)) ctx.warnings.push(`${name}: 未记录的额外文件 ${item.tag}/${entry}`);
+    }
+  }
+}
+
 async function cmdVerify(cfg: Config): Promise<void> {
   const dirs = findProjectDirs(cfg.rootDir);
-  const issues: string[] = [];
-  const checked: string[] = [];
-  let hashed = 0;
+  const ctx: VerifyContext = { issues: [], warnings: [], assets: 0, hashed: 0, noBaseline: 0 };
+  const names: string[] = [];
+  const onlyKeys = new Set(
+    cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
+  );
 
   for (const dir of dirs) {
     let meta: ProjectMeta;
     try {
       meta = readMeta(dir)!;
     } catch (err) {
-      issues.push(`${dir}: meta.json 无法读取：${String(err)}`);
+      ctx.issues.push(`${dir}: meta.json 无法读取：${String(err)}`);
       continue;
     }
-    const name = `${meta.id.owner}/${meta.id.repo}`;
-    checked.push(name);
+    if (onlyKeys.size > 0 && !onlyKeys.has(sourceKey({ host: meta.id.host, path: meta.id.path }))) continue;
+    const name = sourceLabel(meta.id);
+    names.push(name);
 
-    if (cfg.includeCode) {
+    // ---------- code ----------
+    if (cfg.includeCode && meta.code.status !== "none") {
       const codeDir = join(dir, "code");
-      if (!existsSync(join(codeDir, ".git"))) {
-        if (meta.code.status === "ok") issues.push(`${name}: code 目录缺失或不是 git 仓库`);
-      } else if (meta.code.status === "ok" && meta.code.head) {
-        const head = await getHead(codeDir);
-        if (!head) issues.push(`${name}: code 没有 HEAD`);
-        else if (head !== meta.code.head) {
-          issues.push(`${name}: code HEAD 与 meta 不一致（${head.slice(0, 8)} vs ${meta.code.head.slice(0, 8)}）`);
-        }
+      await verifyGitRepo(`${name} code`, codeDir, meta.code.head, cfg, ctx);
+      if (cfg.deep && cfg.fsck && existsSync(join(codeDir, ".git"))) {
+        await verifyDeepCode(name, codeDir, meta, ctx);
       }
     }
 
-    if (cfg.includeRelease) {
-      for (const item of meta.release.items) {
-        for (const asset of item.assets) {
-          const file = join(dir, "release", item.folder, sanitizeSegment(asset.name));
-          if (!existsSync(file)) {
-            issues.push(`${name}: 缺少 release 文件 ${item.tag}/${asset.name}`);
-            continue;
-          }
-          const size = statSync(file).size;
-          if (size !== asset.size) {
-            issues.push(`${name}: 大小不符 ${item.tag}/${asset.name}（${size} != ${asset.size}）`);
-            continue;
-          }
-          if (cfg.hashAssets) {
-            const baseline = parseDigest(asset.digest) ?? asset.sha256 ?? null;
-            if (baseline) {
-              hashed++;
-              const actual = await sha256File(file);
-              if (actual !== baseline) issues.push(`${name}: sha256 不符 ${item.tag}/${asset.name}`);
-            }
-          }
-        }
+    // ---------- wiki ----------
+    if (cfg.includeWiki) {
+      const wikiDir = join(dir, "wiki");
+      const recorded = meta.wiki.status === "ok" || meta.wiki.status === "partial";
+      if (recorded) {
+        await verifyGitRepo(`${name} wiki`, wikiDir, meta.wiki.head, cfg, ctx);
+      } else if (existsSync(join(wikiDir, ".git"))) {
+        ctx.warnings.push(`${name}: 存在未记录的 wiki 目录（meta.wiki.status=${meta.wiki.status}）`);
       }
     }
+
+    // ---------- release ----------
+    if (cfg.includeRelease) await verifyRelease(dir, name, meta, cfg, ctx);
   }
 
-  log.section(`校验完成：${checked.length} 个项目`);
-  if (cfg.hashAssets) log.info(`哈希校验：${hashed} 个资产`);
-  if (issues.length === 0) {
-    log.ok("未发现问题");
+  log.section(`校验完成：${names.length} 个项目`);
+  log.info(
+    `release 资产：${ctx.assets} 个${cfg.hashAssets ? `，sha256 校验 ${ctx.hashed} 个` : "（已跳过 sha256）"}`,
+  );
+  if (ctx.noBaseline > 0) {
+    log.warn(`${ctx.noBaseline} 个资产没有可比对的 sha256 基准（再同步一次即可补齐）`);
+  }
+  for (const w of ctx.warnings) log.warn(w);
+  if (ctx.issues.length === 0) {
+    log.ok("未发现完整性问题");
   } else {
-    for (const issue of issues) log.warn(issue);
+    for (const issue of ctx.issues) log.error(issue);
+    log.section(`共发现 ${ctx.issues.length} 个问题`);
     process.exitCode = 1;
   }
 }

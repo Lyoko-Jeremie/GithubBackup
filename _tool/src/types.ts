@@ -2,6 +2,9 @@
  * 统一的数据结构定义。meta.json 的 schema 是脚本遍历与增量的唯一真相。
  */
 
+/** 备份来源：GitHub 走平台 API，其他 git 主机只备份代码 */
+export type SourceKind = "github" | "git";
+
 /** 单个 release 资产的备份状态 */
 export interface AssetRecord {
   /** 远程原始文件名 */
@@ -13,7 +16,7 @@ export interface AssetRecord {
   etag?: string | null;
   /** 远程 digest（如 sha256:...），新 API 才有 */
   digest?: string | null;
-  /** 本地记录的 sha256（--hash 时计算） */
+  /** 本地记录的 sha256（默认计算，--no-hash 时不记录） */
   sha256?: string | null;
   /** 本地实际落盘大小 */
   localSize?: number;
@@ -92,8 +95,14 @@ export interface ProjectMeta {
   id: {
     owner: string;
     repo: string;
-    /** GitHub 数字 ID，用于防同名/改名错配 */
+    /** GitHub 数字 ID，用于防同名/改名错配；非 GitHub 为 null */
     number: number | null;
+    /** 来源类型；老版本 meta 缺省为 github */
+    kind: SourceKind;
+    /** 主机名，如 github.com / git.tartarus.org */
+    host: string;
+    /** 仓库路径（可含多级 group），如 simon/putty */
+    path: string;
   };
   url: {
     html: string;
@@ -131,8 +140,15 @@ export interface ProjectMeta {
 
 /** 清单里的一行 / 扫描到的一个目标 */
 export interface Target {
+  kind: SourceKind;
+  /** 主机名，如 github.com / git.tartarus.org（可能带端口） */
+  host: string;
+  /** 仓库路径（去掉 .git），如 simon/putty */
+  path: string;
   owner: string;
   repo: string;
+  /** clone/fetch 使用的完整 URL */
+  gitUrl: string;
   fromReposFile: boolean;
   fromScan: boolean;
 }

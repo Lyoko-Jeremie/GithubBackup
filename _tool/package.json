@@ -3,8 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "抢救性备份 GitHub 仓库（code / wiki / release）",
+  "description": "抢救性备份代码仓库（GitHub：code/wiki/release；其他 git 源：code）",
   "scripts": {
+    "ui": "bun run src/server.ts",
     "sync": "bun run src/index.ts sync",
     "new": "bun run src/index.ts new",
     "list": "bun run src/index.ts list",

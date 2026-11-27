@@ -478,6 +478,15 @@ export async function getHead(repoDir: string): Promise<string | null> {
   return r.code === 0 ? r.stdout.trim() || null : null;
 }
 
+/**
+ * 明确绑定某个仓库的 .git，防止 .git 损坏时 git 向上发现到父级仓库
+ * （备份根目录本身常常也是一个 git 仓库，否则会校验错对象）。
+ */
+export function repoGitArgs(repoDir: string): string[] {
+  const dir = repoDir.replace(/\\/g, "/");
+  return [`--git-dir=${dir}/.git`, `--work-tree=${dir}`];
+}
+
 /** 探测默认分支：origin/HEAD 优先，其次本地 HEAD 指向的分支 */
 export async function detectDefaultBranch(repoDir: string): Promise<string | null> {
   const remote = await git(["rev-parse", "--abbrev-ref", "origin/HEAD"], { cwd: repoDir });

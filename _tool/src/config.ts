@@ -20,7 +20,12 @@ export interface Config {
   includeRelease: boolean;
   includeLfs: boolean;
   withPrs: boolean;
+  /** verify 时是否做 sha256 全量校验（默认开启，--no-hash 关闭） */
   hashAssets: boolean;
+  /** verify 时做全量 git fsck（默认只做连通性检查） */
+  deep: boolean;
+  /** verify 时是否检查 git 对象库（--no-fsck 关闭） */
+  fsck: boolean;
   includeDrafts: boolean;
   concurrency: number;
   assetConcurrency: number;
@@ -116,7 +121,9 @@ export function parseArgs(argv: string[]): Config {
     includeRelease: true,
     includeLfs: true,
     withPrs: false,
-    hashAssets: false,
+    hashAssets: true,
+    deep: false,
+    fsck: true,
     includeDrafts: false,
     concurrency: 1,
     assetConcurrency: 4,
@@ -182,6 +189,15 @@ export function parseArgs(argv: string[]): Config {
       case "--hash":
         cfg.hashAssets = true;
         break;
+      case "--no-hash":
+        cfg.hashAssets = false;
+        break;
+      case "--deep":
+        cfg.deep = true;
+        break;
+      case "--no-fsck":
+        cfg.fsck = false;
+        break;
       case "--include-drafts":
         cfg.includeDrafts = true;
         break;
@@ -230,7 +246,7 @@ export function parseArgs(argv: string[]): Config {
 }
 
 export function printHelp(): void {
-  console.log(`GitHub 抢救性备份工具
+  console.log(`代码仓库抢救性备份工具（GitHub / 其他 git 源）
 
 用法：
   bun run _tool/src/index.ts [sync|list|verify] [选项]
@@ -239,19 +255,32 @@ export function printHelp(): void {
   sync     创建/更新备份（默认）
   new      只处理 repos.txt 中尚未备份的新项目，已备份的一律跳过
   list     列出已备份项目及状态
-  verify   校验本地文件与 meta 记录是否一致
+  verify   校验备份完整性：文件存在、大小、sha256、git 对象库（fsck）、
+           wiki/submodule、release 记录与落盘一致性
+
+支持的来源：
+  - GitHub：owner/repo、github.com/owner/repo、https://github.com/owner/repo
+    备份 code + wiki + release（走 GitHub API）。
+  - 其他 git 主机：任意 git URL，如
+      https://git.tartarus.org/simon/putty.git
+      https://gitlab.com/group/sub/repo.git
+      git@git.example.com:group/repo.git
+    只备份 git 仓库代码（全历史/全分支/tag/submodule/LFS），不调用平台 API。
 
 选项：
   --repos <file>            项目清单，默认 <根>/repos.txt
-  --only <owner/repo>       只处理指定项目，可重复或逗号分隔
-  --token <token>           直接指定 token（默认读 GH_TOKEN 环境变量 / GH_TOKEN.txt）
+  --only <target>           只处理指定项目：owner/repo 或 git URL，可重复或逗号分隔
+  --token <token>           直接指定 GitHub token（默认读 GH_TOKEN 环境变量 / GH_TOKEN.txt）
   --root <dir>              备份根目录，默认为 _tool 的上一级
   --no-code                 跳过代码仓库
-  --no-wiki                 跳过 wiki
-  --no-release              跳过 release
+  --no-wiki                 跳过 wiki（仅 GitHub）
+  --no-release              跳过 release（仅 GitHub）
   --no-lfs                  跳过 Git LFS 对象
-  --with-prs                额外拉取 refs/pull/*（体积可能很大）
-  --hash                    同步时总是记录 sha256；verify 时加此项做全量哈希校验
+  --with-prs                额外拉取 refs/pull/*（仅 GitHub，体积可能很大）
+  --hash                    兼容旧用法（现默认记录 sha256，用 --no-hash 关闭）
+  --no-hash                 verify 时跳过 sha256 校验，只查存在性与大小
+  --deep                    verify 时做全量 git fsck，并检查 LFS、submodule、工作区缺失文件
+  --no-fsck                 verify 时跳过 git fsck（只查引用与落盘文件）
   --include-drafts          包含 draft release（需有权限）
   --concurrency <n>         项目级并发，默认 1
   --asset-concurrency <n>   release 资产并发，默认 4
@@ -264,6 +293,7 @@ export function printHelp(): void {
   bun run _tool/src/index.ts sync
   bun run _tool/src/index.ts new
   bun run _tool/src/index.ts sync --only yt-dlp/yt-dlp
+  bun run _tool/src/index.ts sync --only git.tartarus.org/simon/putty
   bun run _tool/src/index.ts list
 `);
 }

@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>代码仓库备份控制台</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel2: #1c232c;
+    --line: #2a333d;
+    --text: #c9d1d9;
+    --dim: #8b949e;
+    --accent: #2f81f7;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", "Microsoft YaHei Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  header .dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--dim); margin-right: 6px; vertical-align: 1px;
+  }
+  header .dot.on { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  header .dot.run { background: var(--accent); box-shadow: 0 0 6px var(--accent); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  header .meta { color: var(--dim); font-size: 12px; }
+  .spacer { flex: 1; }
+
+  button {
+    font: inherit; font-size: 13px;
+    color: var(--text); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: 5px 12px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: #3d4752; background: #222b35; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover:not(:disabled) { background: #2f81f7; border-color: #2f81f7; }
+  button.danger { color: var(--err); border-color: #5a2a2a; }
+  button.sm { padding: 2px 8px; font-size: 12px; }
+
+  .opts { display: flex; gap: 12px; font-size: 13px; color: var(--dim); user-select: none; }
+  .opts label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+  input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
+  .actions { display: flex; gap: 6px; }
+  .actions button { white-space: nowrap; }
+
+  main {
+    flex: 1; min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(340px, 1fr);
+    gap: 12px; padding: 12px;
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .panel > .bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; border-bottom: 1px solid var(--line);
+    font-size: 12px; color: var(--dim);
+  }
+  .panel > .bar b { color: var(--text); font-weight: 600; font-size: 13px; }
+
+  .tablewrap { flex: 1; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  th:nth-child(1), td:nth-child(1) { width: 28px; }
+  th:nth-child(3), td:nth-child(3) { width: 58px; }
+  th:nth-child(4), td:nth-child(4) { width: 78px; }
+  th:nth-child(5), td:nth-child(5) { width: 64px; }
+  th:nth-child(6), td:nth-child(6) { width: 92px; }
+  th:nth-child(7), td:nth-child(7) { width: 84px; }
+  th:nth-child(8), td:nth-child(8) { width: 126px; }
+  td.name a { margin-right: 2px; }
+  td.name button { margin-left: 6px; vertical-align: 1px; }
+  th {
+    position: sticky; top: 0; z-index: 1;
+    background: var(--panel2); color: var(--dim);
+    font-weight: 500; font-size: 12px;
+  }
+  tr:hover td { background: #1b222b; }
+  tr.running td { background: #17273b; }
+  tr.sel td { background: #16212e; }
+  td.name { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  td.name a { color: var(--text); text-decoration: none; }
+  td.name a:hover { color: var(--accent); }
+  td.num, th.num { text-align: right; font-family: var(--mono); font-size: 12px; }
+  td.mono { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+  .chip {
+    display: inline-block; padding: 0 6px; border-radius: 10px;
+    font-size: 11px; line-height: 17px; border: 1px solid transparent;
+  }
+  .chip.ok { color: var(--ok); background: #10281a; border-color: #1e4a2c; }
+  .chip.warn { color: var(--warn); background: #2b2413; border-color: #56451c; }
+  .chip.err { color: var(--err); background: #2d1618; border-color: #5a2a2a; }
+  .chip.muted { color: var(--dim); background: #1a2028; border-color: #2a333d; }
+  .tag {
+    font-size: 11px; color: var(--warn); border: 1px solid #56451c;
+    background: #2b2413; border-radius: 4px; padding: 0 4px; margin-left: 6px;
+  }
+  .tag.gone { color: var(--dim); border-color: var(--line); background: #1a2028; }
+  .tag.src { color: #58a6ff; border-color: #1f4b7a; background: #12233a; }
+  .warnmark { color: var(--err); cursor: help; margin-left: 4px; }
+
+  #log {
+    flex: 1; overflow: auto; padding: 8px 10px;
+    font-family: var(--mono); font-size: 12px; line-height: 1.55;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  #log .l { }
+  #log .s { color: #58a6ff; font-weight: 600; margin: 8px 0 2px; }
+  #log .ok { color: var(--ok); }
+  #log .warn { color: var(--warn); }
+  #log .err { color: var(--err); }
+  #log .sys { color: var(--dim); font-style: italic; }
+  #progress {
+    padding: 4px 10px; border-top: 1px solid var(--line);
+    font-family: var(--mono); font-size: 12px; color: var(--accent);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    min-height: 24px;
+  }
+  .foot { padding: 6px 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim); }
+
+  dialog {
+    background: var(--panel); color: var(--text);
+    border: 1px solid var(--line); border-radius: 10px;
+    width: min(760px, 92vw); padding: 0;
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  dialog h3 { margin: 0; padding: 12px 16px; border-bottom: 1px solid var(--line); font-size: 14px; }
+  dialog .body { padding: 12px 16px; }
+  dialog textarea {
+    width: 100%; height: 46vh; resize: vertical;
+    background: #0b0f14; color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px;
+    font-family: var(--mono); font-size: 13px; line-height: 1.6; padding: 10px;
+  }
+  dialog .hint { color: var(--dim); font-size: 12px; margin: 0 0 8px; }
+  dialog .row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  dialog .msg { font-size: 12px; color: var(--warn); }
+  dialog .msg.err { color: var(--err); white-space: pre-wrap; }
+
+  @media (max-width: 1000px) {
+    main { grid-template-columns: 1fr; grid-template-rows: minmax(240px, 1fr) minmax(220px, 1fr); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1><span id="stateDot" class="dot"></span>代码仓库备份控制台</h1>
+  <div class="opts">
+    <label><input type="checkbox" id="optCode" checked>代码</label>
+    <label><input type="checkbox" id="optWiki" checked>wiki</label>
+    <label><input type="checkbox" id="optRelease" checked>release</label>
+    <label><input type="checkbox" id="optLfs" checked>LFS</label>
+    <label><input type="checkbox" id="optDeep">深度校验</label>
+  </div>
+  <div class="spacer"></div>
+  <div class="actions">
+    <button id="btnSync" class="primary">同步全部</button>
+    <button id="btnSel" disabled>同步选中</button>
+    <button id="btnNew">只同步新项目</button>
+    <button id="btnVerify">校验完整</button>
+    <button id="btnStop" class="danger" disabled>停止</button>
+  </div>
+</header>
+
+<main>
+  <section class="panel">
+    <div class="bar">
+      <b>项目</b>
+      <span id="summary">加载中…</span>
+      <div class="spacer"></div>
+      <button id="btnRefresh" class="sm">刷新</button>
+      <button id="btnRepos" class="sm">编辑清单</button>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:28px"><input type="checkbox" id="checkAll" title="全选"></th>
+            <th>项目</th>
+            <th>来源</th>
+            <th>code</th>
+            <th>wiki</th>
+            <th>release</th>
+            <th class="num">大小</th>
+            <th>最后同步</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="foot" id="foot">—</div>
+  </section>
+
+  <section class="panel">
+    <div class="bar">
+      <b>运行日志</b>
+      <span id="runTitle" style="margin-left:4px">就绪</span>
+      <div class="spacer"></div>
+      <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+        <input type="checkbox" id="autoScroll" checked>跟随
+      </label>
+      <button id="btnClear" class="sm">清空</button>
+    </div>
+    <div id="log"></div>
+    <div id="progress"></div>
+  </section>
+</main>
+
+<dialog id="reposDlg">
+  <h3>编辑 repos.txt</h3>
+  <div class="body">
+    <p class="hint">每行一个 GitHub 项目（<code>owner/repo</code>）或任意 git 仓库 URL（如 <code>https://git.tartarus.org/simon/putty.git</code>）；<code>#</code> 开头为注释。非 GitHub 来源只备份 git 代码。保存后列表会刷新，新条目显示为「待备份」。</p>
+    <textarea id="reposText" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="reposSave" class="primary">保存</button>
+      <button id="reposCancel">取消</button>
+      <span class="msg" id="reposMsg"></span>
+    </div>
+  </div>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+const S = {
+  projects: [],
+  selected: new Set(),
+  running: false,
+  currentName: null,
+  root: "",
+};
+
+// ---------------------------------------------------------------- 工具函数
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function fmtBytes(n) {
+  if (!n || n <= 0) return "0";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let v = n, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i === 0 ? 0 : 1) + u[i];
+}
+
+function fmtTime(iso) {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso).slice(0, 16).replace("T", " ");
+  const p = (x) => String(x).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
+
+function fmtDur(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s + " 秒";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + " 分 " + (s % 60) + " 秒";
+  return Math.floor(m / 60) + " 小时 " + (m % 60) + " 分";
+}
+
+function chip(status) {
+  const cls = { ok: "ok", partial: "warn", error: "err", absent: "muted", none: "muted", skipped: "muted" }[status] || "muted";
+  return '<span class="chip ' + cls + '">' + esc(status) + "</span>";
+}
+
+// ---------------------------------------------------------------- 列表
+
+function rowHtml(p) {
+  const sel = S.selected.has(p.name) ? " sel" : "";
+  const run = S.currentName === p.name ? " running" : "";
+  const tags = [];
+  if (p.kind === "git") tags.push('<span class="tag src">git</span>');
+  if (p.pending) tags.push('<span class="tag">待备份</span>');
+  if (p.flags.gone) tags.push('<span class="tag gone">已消失</span>');
+  if (p.flags.archived) tags.push('<span class="tag gone">归档</span>');
+  if (p.flags.private) tags.push('<span class="tag gone">私有</span>');
+  if (p.submodules.failed > 0) tags.push('<span class="tag">子模块失败 ' + p.submodules.failed + "</span>");
+
+  const codeText = p.pending ? "-" : (p.code.head ? p.code.head.slice(0, 8) : (p.code.status === "ok" ? "-" : p.code.status));
+  const errText = p.errors.length
+    ? p.errors.map((e) => "[" + e.stage + "] " + e.message).join("\n")
+    : "";
+  const errMark = errText ? '<span class="warnmark" title="' + esc(errText) + '">⚠</span>' : "";
+  const openBtn = p.dir
+    ? '<button class="sm" data-open="' + esc(p.dir) + '" title="在资源管理器中打开">打开</button>'
+    : "";
+
+  return '<tr class="' + sel + run + '" data-name="' + esc(p.name) + '">'
+    + '<td><input type="checkbox" data-check="' + esc(p.name) + '"' + (S.selected.has(p.name) ? " checked" : "") + '></td>'
+    + '<td class="name"><a href="#" data-check2="' + esc(p.name) + '" title="' + esc(p.name) + '">' + esc(p.name) + "</a>"
+    + errMark + tags.join("") + " " + openBtn + "</td>"
+    + "<td>" + (p.kind === "git" ? '<span class="chip muted">git</span>' : '<span class="chip muted">GitHub</span>') + "</td>"
+    + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.code.status)) + "</td>"
+    + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.wiki.status)) + "</td>"
+    + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.release.status) + (p.release.count ? ' <span class="mono">' + p.release.count + "</span>" : "")) + "</td>"
+    + '<td class="num">' + (p.pending ? "-" : fmtBytes(p.sizeBytes)) + "</td>"
+    + '<td class="mono">' + (p.pending ? "从未" : fmtTime(p.lastSyncAt)) + "</td>"
+    + "</tr>";
+}
+
+function renderTable() {
+  $("rows").innerHTML = S.projects.map(rowHtml).join("") || '<tr><td colspan="8" style="color:var(--dim)">暂无项目</td></tr>';
+  const backed = S.projects.filter((p) => !p.pending).length;
+  const pending = S.projects.length - backed;
+  const total = S.projects.reduce((s, p) => s + p.sizeBytes, 0);
+  $("summary").textContent = "共 " + S.projects.length + " 个（已备份 " + backed + (pending ? " / 待备份 " + pending : "") + "）";
+  $("foot").textContent = "占用 " + fmtBytes(total) + "　根目录 " + S.root;
+  $("checkAll").checked = S.projects.length > 0 && S.selected.size === S.projects.length;
+  updateButtons();
+}
+
+async function loadProjects() {
+  try {
+    const r = await fetch("/api/projects");
+    const data = await r.json();
+    S.projects = data.projects || [];
+    S.root = data.root || "";
+    // 丢掉已经不存在的选中项
+    const names = new Set(S.projects.map((p) => p.name));
+    for (const n of S.selected) if (!names.has(n)) S.selected.delete(n);
+    renderTable();
+    $("stateDot").className = "dot on";
+  } catch (err) {
+    $("summary").textContent = "无法连接服务：" + err;
+    $("stateDot").className = "dot";
+  }
+}
+
+function updateButtons() {
+  const has = S.selected.size > 0;
+  $("btnSel").disabled = S.running || !has;
+  $("btnSel").textContent = has ? "同步选中（" + S.selected.size + "）" : "同步选中";
+  $("btnSync").disabled = S.running;
+  $("btnNew").disabled = S.running;
+  $("btnVerify").disabled = S.running;
+  $("btnStop").disabled = !S.running;
+  $("btnRefresh").disabled = false;
+}
+
+// ---------------------------------------------------------------- 日志
+
+function appendLine(text, kind) {
+  const div = document.createElement("div");
+  div.className = "l" + (kind ? " " + kind : "");
+  div.textContent = text;
+  const box = $("log");
+  box.appendChild(div);
+  while (box.childElementCount > 4000) box.removeChild(box.firstElementChild);
+  scrollLog();
+}
+
+function appendSection(text) {
+  const div = document.createElement("div");
+  div.className = "s";
+  div.textContent = "▶ " + text;
+  const box = $("log");
+  box.appendChild(div);
+  while (box.childElementCount > 4000) box.removeChild(box.firstElementChild);
+  scrollLog();
+  // 高亮当前项目行
+  if (/^\S+\/\S+$/.test(text)) {
+    S.currentName = text;
+    document.querySelectorAll("#rows tr").forEach((tr) => {
+      tr.classList.toggle("running", tr.dataset.name === text);
+    });
+  }
+}
+
+function scrollLog() {
+  if (!$("autoScroll").checked) return;
+  const box = $("log");
+  box.scrollTop = box.scrollHeight;
+}
+
+function setProgress(text) {
+  $("progress").textContent = text || "";
+}
+
+function classify(text) {
+  if (/^✓/.test(text)) return "ok";
+  if (/^⚠/.test(text)) return "warn";
+  if (/^✗/.test(text)) return "err";
+  return "";
+}
+
+// ---------------------------------------------------------------- 运行
+
+function currentOptions() {
+  return {
+    code: $("optCode").checked,
+    wiki: $("optWiki").checked,
+    release: $("optRelease").checked,
+    lfs: $("optLfs").checked,
+    hash: true,
+    deep: $("optDeep").checked,
+  };
+}
+
+function setRunning(on, title) {
+  S.running = on;
+  if (!on) S.currentName = null;
+  $("stateDot").className = on ? "dot run" : "dot on";
+  $("runTitle").textContent = title || (on ? "运行中…" : "就绪");
+  document.querySelectorAll("#rows tr").forEach((tr) => tr.classList.remove("running"));
+  updateButtons();
+}
+
+async function consume(res, label) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          let ev;
+          try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+          handleEvent(ev);
+        }
+      }
+    }
+  } catch (err) {
+    appendLine("⚠ 日志流中断：" + err, "warn");
+  } finally {
+    setProgress("");
+    setRunning(false, label ? label + " 结束" : "就绪");
+    loadProjects();
+  }
+}
+
+function handleEvent(ev) {
+  switch (ev.type) {
+    case "start":
+      appendLine("");
+      appendLine("$ bun " + ev.args, "sys");
+      appendLine("开始于 " + fmtTime(new Date().toISOString()), "sys");
+      break;
+    case "line":
+      appendLine(ev.text, classify(ev.text));
+      break;
+    case "raw":
+      appendLine(ev.text);
+      break;
+    case "progress":
+      setProgress(ev.text);
+      break;
+    case "section":
+      appendSection(ev.text);
+      break;
+    case "error":
+      appendLine("✗ " + ev.message, "err");
+      break;
+    case "done":
+      appendLine("");
+      if (ev.stopped) {
+        appendLine("⏹ 已停止（耗时 " + fmtDur(ev.durationMs) + "）", "warn");
+      } else {
+        appendLine((ev.exitCode === 0 ? "✓" : "✗") + " 结束：退出码 " + ev.exitCode + "，耗时 " + fmtDur(ev.durationMs), ev.exitCode === 0 ? "ok" : "err");
+      }
+      break;
+  }
+}
+
+async function run(cmd, only) {
+  if (S.running) return;
+  const opts = currentOptions();
+  const q = new URLSearchParams({ cmd });
+  if (only && only.length) q.set("only", only.join(","));
+  q.set("code", opts.code ? "1" : "0");
+  q.set("wiki", opts.wiki ? "1" : "0");
+  q.set("release", opts.release ? "1" : "0");
+  q.set("lfs", opts.lfs ? "1" : "0");
+  q.set("hash", "1");
+  q.set("deep", opts.deep ? "1" : "0");
+
+  setRunning(true, cmd === "sync" ? "同步中…" : cmd === "new" ? "同步新项目…" : "校验中…");
+  $("log").innerHTML = "";
+  setProgress("");
+  try {
+    const res = await fetch("/api/run?" + q.toString(), { headers: { accept: "text/event-stream" } });
+    if (!res.ok || !res.body) {
+      const j = await res.json().catch(() => ({}));
+      setRunning(false, "就绪");
+      appendLine("⚠ " + (j.error || "HTTP " + res.status), "warn");
+      return;
+    }
+    await consume(res, cmd === "sync" ? "同步" : cmd === "new" ? "同步新项目" : "校验");
+  } catch (err) {
+    setRunning(false, "就绪");
+    appendLine("⚠ 请求失败：" + err, "warn");
+  }
+}
+
+async function attachRunning() {
+  if (S.running) return;
+  setRunning(true, "接续运行中的任务…");
+  try {
+    const res = await fetch("/api/run?attach=1", { headers: { accept: "text/event-stream" } });
+    if (!res.ok || !res.body) { setRunning(false, "就绪"); return; }
+    await consume(res, "任务");
+  } catch {
+    setRunning(false, "就绪");
+  }
+}
+
+async function stopRun() {
+  try {
+    const r = await fetch("/api/stop", { method: "POST" });
+    const j = await r.json();
+    if (!j.ok) appendLine("⚠ " + (j.error || "停止失败"), "warn");
+    else appendLine("· 已请求停止…", "sys");
+  } catch (err) {
+    appendLine("⚠ 停止失败：" + err, "warn");
+  }
+}
+
+// ---------------------------------------------------------------- 清单
+
+async function openRepos() {
+  $("reposMsg").textContent = "";
+  $("reposMsg").className = "msg";
+  try {
+    const r = await fetch("/api/repos");
+    const j = await r.json();
+    $("reposText").value = j.text || "";
+    $("reposDlg").showModal();
+  } catch (err) {
+    alert("读取 repos.txt 失败：" + err);
+  }
+}
+
+async function saveRepos() {
+  $("reposMsg").textContent = "保存中…";
+  $("reposMsg").className = "msg";
+  try {
+    const r = await fetch("/api/repos", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: $("reposText").value }),
+    });
+    const j = await r.json();
+    if (j.ok) {
+      $("reposMsg").textContent = "已保存";
+      $("reposMsg").className = "msg";
+      setTimeout(() => $("reposDlg").close(), 400);
+      loadProjects();
+    } else {
+      $("reposMsg").textContent = j.error || "保存失败";
+      $("reposMsg").className = "msg err";
+    }
+  } catch (err) {
+    $("reposMsg").textContent = String(err);
+    $("reposMsg").className = "msg err";
+  }
+}
+
+// ---------------------------------------------------------------- 事件绑定
+
+$("btnSync").onclick = () => run("sync");
+$("btnSel").onclick = () => run("sync", [...S.selected]);
+$("btnNew").onclick = () => run("new");
+$("btnVerify").onclick = () => run("verify");
+$("btnStop").onclick = stopRun;
+$("btnRefresh").onclick = loadProjects;
+$("btnRepos").onclick = openRepos;
+$("btnClear").onclick = () => { $("log").innerHTML = ""; setProgress(""); };
+$("reposSave").onclick = saveRepos;
+$("reposCancel").onclick = () => $("reposDlg").close();
+
+$("checkAll").onchange = (e) => {
+  S.selected.clear();
+  if (e.target.checked) for (const p of S.projects) S.selected.add(p.name);
+  renderTable();
+};
+
+$("rows").addEventListener("click", (e) => {
+  const open = e.target.closest("[data-open]");
+  if (open) {
+    fetch("/api/open?path=" + encodeURIComponent(open.dataset.open)).then((r) => r.json()).then((j) => {
+      if (!j.ok) appendLine("⚠ " + j.error, "warn");
+    });
+    return;
+  }
+  const check = e.target.closest("input[data-check]");
+  if (check) {
+    const name = check.dataset.check;
+    if (check.checked) S.selected.add(name); else S.selected.delete(name);
+    const tr = check.closest("tr");
+    if (tr) tr.classList.toggle("sel", check.checked);
+    updateButtons();
+    $("checkAll").checked = S.projects.length > 0 && S.selected.size === S.projects.length;
+    return;
+  }
+  const a = e.target.closest("[data-check2]");
+  if (a) {
+    e.preventDefault();
+    const name = a.dataset.check2;
+    const p = S.projects.find((x) => x.name === name);
+    if (!p) return;
+    if (S.selected.has(name)) S.selected.delete(name); else S.selected.add(name);
+    renderTable();
+  }
+});
+
+// ---------------------------------------------------------------- 启动
+
+(async () => {
+  await loadProjects();
+  appendLine("· 就绪。点上方按钮开始；勾选项目后可用「同步选中」。", "sys");
+  try {
+    const st = await fetch("/api/state").then((r) => r.json());
+    if (st.running) {
+      setRunning(true, "任务运行中");
+      if (st.run && st.run.only && st.run.only.length) S.selected = new Set(st.run.only);
+      attachRunning();
+    } else if (st.lastResult) {
+      $("runTitle").textContent = "上次：" + st.lastResult.cmd + " 退出码 " + st.lastResult.exitCode;
+    }
+  } catch { /* 忽略 */ }
+
+  // 运行期间定时刷新项目状态（sync 每完成一个项目就写一次 meta）
+  setInterval(() => { if (S.running) loadProjects(); }, 3000);
+})();
+</script>
+</body>
+</html>

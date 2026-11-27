@@ -1,0 +1,631 @@
+#!/usr/bin/env bun
+/**
+ * 本地 Web 控制台（只负责简化操作，不重写同步逻辑）。
+ *
+ * 页面上的每个动作都会拼成一条 `bun run src/index.ts <cmd> [参数]` 子进程，
+ * 服务端只做三件事：
+ *   1. 扫描根目录、读 meta.json，返回项目列表；
+ *   2. 把子进程的 stdout/stderr 按行转成 SSE 推给浏览器；
+ *   3. 读写 repos.txt。
+ * 因此 git / release / wiki 的核心代码一行未改，命令行用法照常有效。
+ *
+ * 用法：bun run src/server.ts [--no-open] [--port 39471]
+ */
+
+import { existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { resolveToken } from "./config.ts";
+import { findProjectDirs, parseReposFile, readMeta } from "./meta.ts";
+import { isInside } from "./paths.ts";
+import { parseSource, sourceKey, sourceLabel } from "./source.ts";
+import type { ProjectMeta, SourceKind, StageStatus } from "./types.ts";
+
+const TOOL_DIR = resolve(import.meta.dir, "..");
+const ROOT_DIR = resolve(TOOL_DIR, "..");
+const UI_FILE = join(import.meta.dir, "ui.html");
+const INDEX_TS = join(TOOL_DIR, "src", "index.ts");
+const REPOS_FILE = join(ROOT_DIR, "repos.txt");
+const HOST = "127.0.0.1";
+
+/** 启动时探测一次 token，避免每次列项目都去 spawn gh（gh auth token 有 5s 超时） */
+const TOKEN_LOADED = Boolean(resolveToken(null, ROOT_DIR));
+
+// ---------------------------------------------------------------- 项目列表
+
+interface ProjectRow {
+  folder: string;
+  dir: string;
+  name: string;
+  owner: string;
+  repo: string;
+  kind: SourceKind;
+  host: string;
+  pending: boolean;
+  code: { status: StageStatus | "error"; head: string | null; branches: number; tags: number };
+  wiki: { status: StageStatus };
+  release: { status: StageStatus | "error"; count: number };
+  submodules: { status: StageStatus; count: number; failed: number };
+  lfs: { used: boolean; status: StageStatus };
+  flags: { gone: boolean; archived: boolean; fork: boolean; private: boolean };
+  lastSyncAt: string | null;
+  sizeBytes: number;
+  errors: { stage: string; message: string }[];
+}
+
+function emptyStages(): Pick<ProjectRow, "code" | "wiki" | "release" | "submodules" | "lfs" | "flags"> {
+  return {
+    code: { status: "none", head: null, branches: 0, tags: 0 },
+    wiki: { status: "none" },
+    release: { status: "none", count: 0 },
+    submodules: { status: "none", count: 0, failed: 0 },
+    lfs: { used: false, status: "none" },
+    flags: { gone: false, archived: false, fork: false, private: false },
+  };
+}
+
+function metaSize(meta: ProjectMeta): number {
+  const code = (meta.code.sizePackKb ?? 0) * 1024 + (meta.wiki.sizePackKb ?? 0) * 1024;
+  const release = meta.release.items.reduce(
+    (sum, item) => sum + item.assets.reduce((s, a) => s + (a.localSize ?? 0), 0),
+    0,
+  );
+  return code + release;
+}
+
+function rowFromMeta(dir: string, meta: ProjectMeta): ProjectRow {
+  return {
+    folder: basename(dir),
+    dir,
+    name: sourceLabel(meta.id),
+    owner: meta.id.owner,
+    repo: meta.id.repo,
+    kind: meta.id.kind,
+    host: meta.id.host,
+    pending: false,
+    code: {
+      status: meta.code.status,
+      head: meta.code.head ?? null,
+      branches: meta.code.branches ?? 0,
+      tags: meta.code.tags ?? 0,
+    },
+    wiki: { status: meta.wiki.status },
+    release: { status: meta.release.status, count: meta.release.count },
+    submodules: {
+      status: meta.submodules.status,
+      count: meta.submodules.count,
+      failed: meta.submodules.failed.length,
+    },
+    lfs: { used: meta.code.lfs.used, status: meta.code.lfs.status },
+    flags: {
+      gone: meta.flags.gone,
+      archived: meta.flags.archived,
+      fork: meta.flags.fork,
+      private: meta.flags.private,
+    },
+    lastSyncAt: meta.timestamps.lastSyncAt ?? meta.code.lastSyncAt ?? null,
+    sizeBytes: metaSize(meta),
+    errors: meta.errors.slice(-8).map((e) => ({ stage: e.stage, message: e.message })),
+  };
+}
+
+function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: boolean; reposFile: string } {
+  const rows: ProjectRow[] = [];
+  const backed = new Set<string>();
+
+  for (const dir of findProjectDirs(ROOT_DIR)) {
+    let meta: ProjectMeta | null = null;
+    try {
+      meta = readMeta(dir);
+    } catch {
+      /* 下面按损坏处理 */
+    }
+    if (!meta) {
+      rows.push({
+        folder: basename(dir),
+        dir,
+        name: basename(dir),
+        owner: "",
+        repo: "",
+        kind: "github",
+        host: "github.com",
+        pending: false,
+        ...emptyStages(),
+        lastSyncAt: null,
+        sizeBytes: 0,
+        errors: [{ stage: "meta", message: "meta.json 无法读取（可能损坏）" }],
+      });
+      continue;
+    }
+    backed.add(sourceKey(meta.id));
+    rows.push(rowFromMeta(dir, meta));
+  }
+
+  // repos.txt 里还没备份的条目：显示为「待备份」，方便一键补跑
+  const pending: ProjectRow[] = [];
+  const seen = new Set<string>();
+  for (const t of parseReposFile(REPOS_FILE)) {
+    const key = sourceKey(t);
+    if (backed.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    pending.push({
+      folder: "",
+      dir: "",
+      name: sourceLabel(t),
+      owner: t.owner,
+      repo: t.repo,
+      kind: t.kind,
+      host: t.host,
+      pending: true,
+      ...emptyStages(),
+      lastSyncAt: null,
+      sizeBytes: 0,
+      errors: [],
+    });
+  }
+
+  rows.sort((a, b) => a.name.localeCompare(b.name));
+  pending.sort((a, b) => a.name.localeCompare(b.name));
+
+  return {
+    projects: [...pending, ...rows],
+    root: ROOT_DIR,
+    tokenLoaded: TOKEN_LOADED,
+    reposFile: REPOS_FILE,
+  };
+}
+
+// ---------------------------------------------------------------- 子进程 + SSE
+
+type SpawnedProc = {
+  exited: Promise<number>;
+  kill: () => void;
+  stdout: ReadableStream<Uint8Array>;
+  stderr: ReadableStream<Uint8Array>;
+};
+
+interface RunOptions {
+  code: boolean;
+  wiki: boolean;
+  release: boolean;
+  lfs: boolean;
+  hash: boolean;
+  deep: boolean;
+}
+
+interface Subscriber {
+  send(ev: unknown): void;
+  close(): void;
+}
+
+let runSeq = 0;
+let current: RunState | null = null;
+let lastResult: { cmd: string; exitCode: number; durationMs: number; finishedAt: string } | null = null;
+
+class RunState {
+  readonly id: number;
+  readonly cmd: string;
+  readonly only: string[];
+  readonly startedAt = Date.now();
+  finishedAt: number | null = null;
+  exitCode: number | null = null;
+  /** 用户点了「停止」，用于前端区分「失败」和「主动中断」 */
+  stopped = false;
+  proc: SpawnedProc | null = null;
+  readonly buffer: unknown[] = [];
+  readonly subscribers = new Set<Subscriber>();
+
+  constructor(cmd: string, only: string[]) {
+    this.id = ++runSeq;
+    this.cmd = cmd;
+    this.only = only;
+  }
+
+  get running(): boolean {
+    return this.finishedAt === null;
+  }
+
+  emit(ev: unknown): void {
+    this.buffer.push(ev);
+    if (this.buffer.length > 500) this.buffer.shift();
+    for (const sub of this.subscribers) sub.send(ev);
+  }
+
+  closeAll(): void {
+    for (const sub of this.subscribers) sub.close();
+    this.subscribers.clear();
+  }
+}
+
+/** 把 chunk 切成行：`\r` 结尾视为进度刷新，`\n` / `\r\n` 视为普通换行 */
+class LineSink {
+  private buf = "";
+  private progressPending: string | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(private readonly run: RunState) {}
+
+  push(text: string): void {
+    this.buf += text;
+    for (;;) {
+      const m = /([^\r\n]*)(\r\n|\r|\n)/.exec(this.buf);
+      if (!m) break;
+      const line = m[1];
+      const sep = m[2];
+      this.buf = this.buf.slice(m[0].length);
+      if (!line.trim()) continue;
+      if (sep === "\r") this.progress(line);
+      else this.line(line);
+    }
+    // 没有换行的超长片段（罕见）直接当一行发掉，避免无限膨胀
+    if (this.buf.length > 8192) {
+      this.line(this.buf);
+      this.buf = "";
+    }
+  }
+
+  flush(): void {
+    if (this.buf.trim()) this.line(this.buf, true);
+    this.buf = "";
+    const p = this.progressPending;
+    this.progressPending = null;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (p) this.run.emit({ type: "progress", text: p });
+    // 清除前端残留的进度行
+    this.run.emit({ type: "progress", text: "" });
+  }
+
+  private progress(line: string): void {
+    this.progressPending = line;
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      const p = this.progressPending;
+      this.progressPending = null;
+      if (p) this.run.emit({ type: "progress", text: p });
+    }, 200);
+  }
+
+  private line(text: string, raw = false): void {
+    this.progressPending = null;
+    const trimmed = text.trimEnd();
+    if (trimmed.startsWith("===")) {
+      this.run.emit({ type: "section", text: trimmed.replace(/^=+\s*/, "").replace(/\s*=+$/, "") });
+      return;
+    }
+    this.run.emit({ type: raw ? "raw" : "line", text: trimmed });
+  }
+}
+
+function buildArgs(cmd: string, only: string[], opts: RunOptions): string[] {
+  const args = ["run", INDEX_TS, cmd];
+  if (only.length > 0) args.push("--only", only.join(","));
+  if (!opts.code) args.push("--no-code");
+  if (!opts.wiki) args.push("--no-wiki");
+  if (!opts.release) args.push("--no-release");
+  if (!opts.lfs) args.push("--no-lfs");
+  if (cmd === "verify") {
+    if (!opts.hash) args.push("--no-hash");
+    if (opts.deep) args.push("--deep");
+  }
+  return args;
+}
+
+function startRun(cmd: string, only: string[], opts: RunOptions): RunState {
+  const run = new RunState(cmd, only);
+  const args = buildArgs(cmd, only, opts);
+  run.emit({ type: "start", cmd, only, args: args.join(" ").split(INDEX_TS).join("src/index.ts") });
+
+  let proc: SpawnedProc;
+  try {
+    // 第一个参数必须是 bun 自身的路径：直接写 "run" 会被当成 PATH 里的同名程序
+    proc = Bun.spawn([process.execPath, ...args], {
+      cwd: TOOL_DIR,
+      env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }) as unknown as SpawnedProc;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    run.emit({ type: "error", message: `无法启动子进程：${message}` });
+    run.finishedAt = Date.now();
+    run.exitCode = -1;
+    run.closeAll();
+    return run;
+  }
+
+  run.proc = proc;
+  void pump(run, proc);
+  return run;
+}
+
+async function pump(run: RunState, proc: SpawnedProc): Promise<void> {
+  const dec = new TextDecoder("utf-8");
+  const out = new LineSink(run);
+  const errSink = new LineSink(run);
+
+  const read = async (stream: ReadableStream<Uint8Array>, sink: LineSink): Promise<void> => {
+    const reader = stream.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sink.push(dec.decode(value, { stream: true }));
+      }
+    } catch {
+      /* 流被中断时按已收到的内容收尾 */
+    } finally {
+      sink.flush();
+    }
+  };
+
+  let code = -1;
+  try {
+    const [exitCode] = await Promise.all([proc.exited, read(proc.stdout, out), read(proc.stderr, errSink)]);
+    code = exitCode;
+  } catch (err) {
+    run.emit({ type: "error", message: `子进程异常：${err instanceof Error ? err.message : String(err)}` });
+  }
+
+  run.exitCode = code;
+  run.finishedAt = Date.now();
+  const durationMs = run.finishedAt - run.startedAt;
+  lastResult = { cmd: run.cmd, exitCode: code, durationMs, finishedAt: new Date(run.finishedAt).toISOString() };
+  run.emit({ type: "done", exitCode: code, durationMs, stopped: run.stopped });
+  run.closeAll();
+  if (current === run) current = null;
+}
+
+function runEventResponse(run: RunState): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const enc = new TextEncoder();
+      let closed = false;
+      const send = (ev: unknown): void => {
+        if (closed) return;
+        try {
+          controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+        } catch {
+          closed = true;
+        }
+      };
+      const heartbeat = setInterval(() => {
+        if (closed) return;
+        try {
+          controller.enqueue(enc.encode(": keep-alive\n\n"));
+        } catch {
+          closed = true;
+        }
+      }, 15000);
+
+      const close = (): void => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        run.subscribers.delete(sub);
+        try {
+          controller.close();
+        } catch {
+          /* 已关闭 */
+        }
+      };
+      const sub: Subscriber = { send, close };
+      run.subscribers.add(sub);
+
+      // 回放缓冲：页面刷新后能接上正在跑的任务
+      for (const ev of run.buffer) send(ev);
+      if (!run.running) close();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
+// ---------------------------------------------------------------- repos.txt
+
+function readReposFile(): { text: string; path: string; exists: boolean } {
+  const exists = existsSync(REPOS_FILE);
+  return { text: exists ? readFileSync(REPOS_FILE, "utf8") : "", path: REPOS_FILE, exists };
+}
+
+/** 校验每行：空行 / # 注释 / owner/repo / 任意 git URL */
+function validateReposText(text: string): string[] {
+  const bad: string[] = [];
+  text.split(/\r?\n/).forEach((raw, i) => {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (!line) return;
+    if (!parseSource(line)) bad.push(`第 ${i + 1} 行：${raw.trim().slice(0, 80)}`);
+  });
+  return bad;
+}
+
+function saveReposText(text: string): { ok: true } | { ok: false; error: string } {
+  const bad = validateReposText(text);
+  if (bad.length > 0) return { ok: false, error: `有 ${bad.length} 行格式不对：\n${bad.join("\n")}` };
+  try {
+    const tmp = `${REPOS_FILE}.tmp`;
+    Bun.write(tmp, text.endsWith("\n") ? text : `${text}\n`);
+    rmSync(REPOS_FILE, { force: true });
+    renameSync(tmp, REPOS_FILE);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOptions } | { error: string } {
+  const cmd = url.searchParams.get("cmd") ?? "sync";
+  if (!["sync", "new", "verify"].includes(cmd)) return { error: `未知命令：${cmd}` };
+  const only = (url.searchParams.get("only") ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const item of only) {
+    if (!parseSource(item)) return { error: `--only 参数不合法：${item}` };
+  }
+  const flag = (key: string, fallback: boolean): boolean => {
+    const v = url.searchParams.get(key);
+    return v === null ? fallback : v === "1";
+  };
+  const opts: RunOptions = {
+    code: flag("code", true),
+    wiki: flag("wiki", true),
+    release: flag("release", true),
+    lfs: flag("lfs", true),
+    hash: flag("hash", true),
+    deep: flag("deep", false),
+  };
+  return { cmd, only, opts };
+}
+
+function handleRequest(req: Request): Response | Promise<Response> {
+  const url = new URL(req.url);
+  const path = url.pathname;
+
+  if (path === "/" || path === "/index.html") {
+    if (!existsSync(UI_FILE)) return new Response("缺少 ui.html", { status: 500 });
+    return new Response(Bun.file(UI_FILE), {
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+    });
+  }
+
+  if (path === "/api/projects") return json(listProjects());
+
+  if (path === "/api/state") {
+    return json({
+      running: Boolean(current?.running),
+      run: current
+        ? {
+            id: current.id,
+            cmd: current.cmd,
+            only: current.only,
+            startedAt: new Date(current.startedAt).toISOString(),
+            elapsedMs: Date.now() - current.startedAt,
+          }
+        : null,
+      lastResult,
+    });
+  }
+
+  if (path === "/api/run") {
+    // 页面刷新后接续正在跑的任务：回放缓冲，不再起新进程
+    if (url.searchParams.get("attach") === "1") {
+      if (!current) return json({ ok: false, error: "没有可接续的任务" }, 404);
+      return runEventResponse(current);
+    }
+    if (current?.running) return json({ ok: false, error: "已有任务在运行，请等它结束或先点「停止」。" }, 409);
+    const parsed = parseRunQuery(url);
+    if ("error" in parsed) return json({ ok: false, error: parsed.error }, 400);
+    current = startRun(parsed.cmd, parsed.only, parsed.opts);
+    return runEventResponse(current);
+  }
+
+  if (path === "/api/stop") {
+    if (req.method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
+    if (!current?.running) return json({ ok: false, error: "当前没有正在运行的任务。" });
+    current.stopped = true;
+    current.proc?.kill();
+    return json({ ok: true });
+  }
+
+  if (path === "/api/repos") {
+    if (req.method === "GET") return json(readReposFile());
+    if (req.method === "POST") {
+      return (async () => {
+        const body = (await req.json().catch(() => null)) as { text?: unknown } | null;
+        if (typeof body?.text !== "string") return json({ ok: false, error: "缺少 text 字段" }, 400);
+        return json(saveReposText(body.text));
+      })();
+    }
+    return json({ ok: false, error: "不支持的方法" }, 405);
+  }
+
+  if (path === "/api/open") {
+    const target = url.searchParams.get("path") ?? "";
+    if (!target || !existsSync(target)) return json({ ok: false, error: "路径不存在" }, 400);
+    if (!isInside(ROOT_DIR, target)) return json({ ok: false, error: "只能打开备份根目录内的路径" }, 400);
+    if (!statSync(target).isDirectory()) return json({ ok: false, error: "不是目录" }, 400);
+    try {
+      Bun.spawn(["explorer.exe", resolve(target)], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      return json({ ok: true });
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  }
+
+  return new Response("Not Found", { status: 404 });
+}
+
+// ---------------------------------------------------------------- 启动
+
+function argValue(name: string): string | null {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? (process.argv[i + 1] ?? null) : null;
+}
+
+const explicitPort = argValue("--port") ?? process.env.GB_UI_PORT ?? null;
+const basePort = Number(explicitPort ?? 39471);
+const openBrowser = !process.argv.includes("--no-open") && process.env.GB_NO_OPEN !== "1";
+
+let server: ReturnType<typeof Bun.serve> | null = null;
+for (let p = basePort; p < basePort + 5; p++) {
+  try {
+    server = Bun.serve({
+      port: p,
+      hostname: HOST,
+      idleTimeout: 255,
+      fetch: handleRequest,
+      error(err) {
+        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+      },
+    });
+    break;
+  } catch (err) {
+    if (p === basePort + 4) {
+      console.error(`无法监听 ${HOST}:${basePort}~${basePort + 4}：${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  }
+}
+
+const url = `http://${HOST}:${server!.port}`;
+console.log(`代码仓库备份控制台已启动：${url}`);
+console.log(`  根目录：${ROOT_DIR}`);
+console.log(`  token：${TOKEN_LOADED ? "已加载" : "未加载（匿名 API 限 60 次/小时）"}`);
+console.log("  按 Ctrl+C 结束服务（关闭窗口不影响已完成的备份）");
+
+if (openBrowser && process.platform === "win32") {
+  try {
+    Bun.spawn(["cmd", "/c", "start", "", url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  } catch {
+    /* 打不开浏览器不影响服务 */
+  }
+}
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    console.log("\n已停止服务。");
+    current?.proc?.kill();
+    server?.stop(true);
+    process.exit(0);
+  });
+}

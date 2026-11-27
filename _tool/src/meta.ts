@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { GhRepo } from "./github.ts";
+import { hostFromGitUrl, parseSource } from "./source.ts";
 import type { ProjectMeta, Target } from "./types.ts";
 
 export const SCHEMA_VERSION = 1;
@@ -35,6 +36,11 @@ function normalizeMeta(m: ProjectMeta): ProjectMeta {
   m.schemaVersion = m.schemaVersion ?? SCHEMA_VERSION;
   m.id.number = m.id.number ?? null;
   m.url = m.url ?? { html: "", git: "", wiki: null };
+  // 老 meta 没有来源字段：按 GitHub 处理，host/path 从 git URL 推导
+  const kind = m.id.kind === "git" ? "git" : "github";
+  m.id.kind = kind;
+  m.id.host = m.id.host ?? (kind === "github" ? "github.com" : hostFromGitUrl(m.url.git));
+  m.id.path = m.id.path ?? `${m.id.owner}/${m.id.repo}`;
   m.flags = m.flags ?? { archived: false, fork: false, private: false, gone: false };
   m.about = m.about ?? { description: null, license: null, stars: null, topics: [], homepage: null };
   m.timestamps = m.timestamps ?? {
@@ -71,15 +77,23 @@ export async function writeMetaAsync(projectDir: string, meta: ProjectMeta): Pro
   renameSync(tmp, file);
 }
 
-export function defaultMeta(owner: string, repo: string, info?: GhRepo): ProjectMeta {
+export function defaultMeta(target: Target, info?: GhRepo): ProjectMeta {
   const now = new Date().toISOString();
-  const wikiUrl = info ? `${info.clone_url.replace(/\.git$/, "")}.wiki.git` : null;
+  const isGithub = target.kind === "github";
+  const wikiUrl = info && isGithub ? `${info.clone_url.replace(/\.git$/, "")}.wiki.git` : null;
   return {
     schemaVersion: SCHEMA_VERSION,
-    id: { owner, repo, number: info?.id ?? null },
+    id: {
+      owner: target.owner,
+      repo: target.repo,
+      number: info?.id ?? null,
+      kind: target.kind,
+      host: target.host,
+      path: target.path,
+    },
     url: {
-      html: info?.html_url ?? `https://github.com/${owner}/${repo}`,
-      git: info?.clone_url ?? `https://github.com/${owner}/${repo}.git`,
+      html: info?.html_url ?? (isGithub ? `https://github.com/${target.owner}/${target.repo}` : ""),
+      git: info?.clone_url ?? target.gitUrl,
       wiki: wikiUrl,
     },
     flags: {
@@ -150,9 +164,18 @@ export function targetsFromScan(rootDir: string): Target[] {
     try {
       const meta = readMeta(dir);
       if (!meta) continue;
+      const kind = meta.id.kind;
+      const host = meta.id.host || (kind === "github" ? "github.com" : hostFromGitUrl(meta.url.git));
+      const path = meta.id.path || `${meta.id.owner}/${meta.id.repo}`;
       targets.push({
+        kind,
+        host,
+        path,
         owner: meta.id.owner,
         repo: meta.id.repo,
+        gitUrl:
+          meta.url.git ||
+          (kind === "github" ? `https://github.com/${meta.id.owner}/${meta.id.repo}.git` : ""),
         fromReposFile: false,
         fromScan: true,
       });
@@ -163,7 +186,11 @@ export function targetsFromScan(rootDir: string): Target[] {
   return targets;
 }
 
-/** 解析 repos.txt：支持空行、# 注释、owner/repo 或完整 URL */
+/**
+ * 解析 repos.txt：支持空行、# 注释。
+ * 每行可以是 GitHub 的 owner/repo，也可以是任意 git URL
+ * （如 https://git.tartarus.org/simon/putty.git、git@host:path.git）。
+ */
 export function parseReposFile(file: string): Target[] {
   if (!existsSync(file)) return [];
   const text = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
@@ -171,21 +198,9 @@ export function parseReposFile(file: string): Target[] {
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.replace(/#.*$/, "").trim();
     if (!line) continue;
-    let owner: string;
-    let repo: string;
-    const urlMatch = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/.exec(line);
-    if (urlMatch) {
-      owner = urlMatch[1];
-      repo = urlMatch[2];
-    } else if (line.includes("/")) {
-      const parts = line.split("/").filter(Boolean);
-      if (parts.length !== 2) continue;
-      owner = parts[0];
-      repo = parts[1];
-    } else {
-      continue;
-    }
-    targets.push({ owner, repo, fromReposFile: true, fromScan: false });
+    const src = parseSource(line);
+    if (!src) continue;
+    targets.push({ ...src, fromReposFile: true, fromScan: false });
   }
   return targets;
 }

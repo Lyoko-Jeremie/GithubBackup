@@ -1,5 +1,7 @@
-# GitHub 抢救性备份清单
-# 每行一个目标，格式：owner/repo 或 https://github.com/owner/repo
+# 代码仓库抢救性备份清单
+# 每行一个目标：
+#   - GitHub 项目：owner/repo 或 https://github.com/owner/repo
+#   - 其他 git 仓库：任意 git URL（只备份代码），如 https://git.tartarus.org/simon/putty.git
 # 空行和 # 开头的行会被忽略。
 
 # 示例（取消注释即可启用）：
@@ -9,9 +11,13 @@
 # 端到端验证样例（跑通后可删除这一行）
 jqlang/jq
 
+# 非 GitHub 来源（只备份 git 代码）
+https://git.tartarus.org/simon/putty.git
+
 # 实际备份目标
 avatarmanz/victory-7900xtx
 fablinoo/kelvaroq
 uiliannn/vitoriabr
 pastiijay/klbf-lab
 trojan-gfw/trojan
+Hut-hzf/ung220z-tool

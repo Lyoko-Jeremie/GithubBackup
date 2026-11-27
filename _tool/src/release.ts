@@ -23,7 +23,6 @@ export interface ReleaseSyncOptions {
   isPrivate: boolean;
   retries: number;
   assetConcurrency: number;
-  hash: boolean;
   includeDrafts: boolean;
   dryRun: boolean;
   prev?: ReleaseStageRecord;
@@ -125,19 +124,26 @@ export async function syncReleases(opts: ReleaseSyncOptions): Promise<ReleaseSta
       const old = prevAsset(opts.prev, rel.tag_name, asset.name);
 
       if (existsSync(dest) && statSync(dest).size === asset.size) {
-        assets.push({
-          name: asset.name,
-          size: asset.size,
-          state: "ok",
-          kind: "asset",
-          etag: asset.digest ? null : (old?.etag ?? null),
-          digest: asset.digest ?? old?.digest ?? null,
-          // 首次补齐基准哈希；之后复用，避免每次同步都重算大文件
-          sha256: old?.sha256 ?? (await sha256File(dest)),
-          localSize: asset.size,
-          downloadedAt: old?.downloadedAt ?? now,
-        });
-        continue;
+        // 首次补齐基准哈希；之后复用，避免每次同步都重算大文件
+        const localSha = old?.sha256 ?? (await sha256File(dest));
+        const remoteDigest = parseDigest(asset.digest ?? null);
+        if (remoteDigest && localSha && remoteDigest !== localSha.toLowerCase()) {
+          // 大小没变但远程内容换了（作者重传同名同大小资产），必须重下
+          log.warn(`  ${rel.tag_name}/${asset.name} 远程 digest 变化（大小相同），重新下载`);
+        } else {
+          assets.push({
+            name: asset.name,
+            size: asset.size,
+            state: "ok",
+            kind: "asset",
+            etag: asset.digest ? null : (old?.etag ?? null),
+            digest: asset.digest ?? old?.digest ?? null,
+            sha256: localSha,
+            localSize: asset.size,
+            downloadedAt: old?.downloadedAt ?? now,
+          });
+          continue;
+        }
       }
 
       const record: AssetRecord = {
