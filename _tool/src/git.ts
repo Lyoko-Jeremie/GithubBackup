@@ -13,7 +13,7 @@
 
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { log } from "./log.ts";
+import { log, StreamWriter } from "./log.ts";
 import { isWindowsSafePath } from "./paths.ts";
 import type { CodeRecord, StageStatus, SubmoduleRecord } from "./types.ts";
 
@@ -59,8 +59,16 @@ export function gitAuthEnv(token: string | null): Record<string, string> {
   };
 }
 
-/** 把流的内容同时写到控制台与日志 */
-async function tee(stream: ReadableStream<Uint8Array> | undefined | null): Promise<string> {
+/**
+ * 把流的内容同时写到控制台与日志。
+ *
+ * 打印走 StreamWriter（并发时自动加 `[项目] ` 前缀，`\r` 进度按行首处理）；
+ * 返回值保持原始文本，供调用方解析，不受前缀影响。
+ */
+async function tee(
+  stream: ReadableStream<Uint8Array> | undefined | null,
+  writer: StreamWriter,
+): Promise<string> {
   if (!stream) return "";
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -71,19 +79,19 @@ async function tee(stream: ReadableStream<Uint8Array> | undefined | null): Promi
       if (done) break;
       const text = decoder.decode(value, { stream: true });
       if (text) {
-        log.consoleWrite(text);
-        log.logRawLines(text);
+        writer.push(text);
         collected += text;
       }
     }
     const tail = decoder.decode();
     if (tail) {
-      log.consoleWrite(tail);
-      log.logRawLines(tail);
+      writer.push(tail);
       collected += tail;
     }
   } catch {
     /* 流读取异常时保留已收集内容 */
+  } finally {
+    writer.flush();
   }
   return collected;
 }
@@ -135,7 +143,8 @@ export async function git(args: string[], opts: GitOptions = {}): Promise<GitRes
   let stdout = "";
   let stderr = "";
   if (opts.progress) {
-    [stdout, stderr] = await Promise.all([tee(proc.stdout), tee(proc.stderr)]);
+    // 两路流各用一个 writer：进度行的「行首」状态不能互相污染
+    [stdout, stderr] = await Promise.all([tee(proc.stdout, new StreamWriter()), tee(proc.stderr, new StreamWriter())]);
   } else {
     [stdout, stderr] = await Promise.all([
       new Response(proc.stdout).text(),

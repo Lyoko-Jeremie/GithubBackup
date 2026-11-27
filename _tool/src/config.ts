@@ -39,9 +39,9 @@ const TOOL_DIR = resolve(import.meta.dir, "..");
 /** 项目根：_tool 的上一级 */
 const DEFAULT_ROOT = resolve(TOOL_DIR, "..");
 
-function intFlag(value: string | undefined, fallback: number, min: number): number {
+function intFlag(value: string | undefined, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER): number {
   const n = Number(value);
-  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min) return fallback;
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) return fallback;
   return n;
 }
 
@@ -125,7 +125,7 @@ export function parseArgs(argv: string[]): Config {
     deep: false,
     fsck: true,
     includeDrafts: false,
-    concurrency: 1,
+    concurrency: 2,
     assetConcurrency: 4,
     retries: 3,
     dryRun: false,
@@ -202,13 +202,13 @@ export function parseArgs(argv: string[]): Config {
         cfg.includeDrafts = true;
         break;
       case "--concurrency":
-        cfg.concurrency = intFlag(next(), 1, 1);
+        cfg.concurrency = intFlag(next(), 2, 1, 8);
         break;
       case "--asset-concurrency":
-        cfg.assetConcurrency = intFlag(next(), 4, 1);
+        cfg.assetConcurrency = intFlag(next(), 4, 1, 16);
         break;
       case "--retries":
-        cfg.retries = intFlag(next(), 3, 0);
+        cfg.retries = intFlag(next(), 3, 0, 10);
         break;
       case "--dry-run":
         cfg.dryRun = true;
@@ -282,8 +282,8 @@ export function printHelp(): void {
   --deep                    verify 时做全量 git fsck，并检查 LFS、submodule、工作区缺失文件
   --no-fsck                 verify 时跳过 git fsck（只查引用与落盘文件）
   --include-drafts          包含 draft release（需有权限）
-  --concurrency <n>         项目级并发，默认 1
-  --asset-concurrency <n>   release 资产并发，默认 4
+  --concurrency <n>         项目级并发，默认 2（1~8）
+  --asset-concurrency <n>   release 资产并发，默认 4（1~16）
   --retries <n>             网络重试次数，默认 3
   --dry-run                 只打印计划，不做修改
   --force                   目录已存在但无 meta.json 时强制接管

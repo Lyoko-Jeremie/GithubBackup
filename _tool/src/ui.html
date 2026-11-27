@@ -64,6 +64,11 @@
   .opts { display: flex; gap: 12px; font-size: 13px; color: var(--dim); user-select: none; }
   .opts label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
   input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
+  input[type="number"] {
+    width: 52px; background: #0b0f14; color: var(--text);
+    border: 1px solid var(--line); border-radius: 5px;
+    padding: 1px 4px; font: inherit; font-size: 12px;
+  }
   .actions { display: flex; gap: 6px; }
   .actions button { white-space: nowrap; }
 
@@ -141,8 +146,8 @@
   #progress {
     padding: 4px 10px; border-top: 1px solid var(--line);
     font-family: var(--mono); font-size: 12px; color: var(--accent);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    min-height: 24px;
+    white-space: pre-wrap; overflow: auto;
+    max-height: 84px; min-height: 24px;
   }
   .foot { padding: 6px 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim); }
 
@@ -179,6 +184,7 @@
     <label><input type="checkbox" id="optRelease" checked>release</label>
     <label><input type="checkbox" id="optLfs" checked>LFS</label>
     <label><input type="checkbox" id="optDeep">深度校验</label>
+    <label title="同时同步/校验的项目数（1~8）">并发 <input type="number" id="optConcurrency" min="1" max="8" step="1" value="2"></label>
   </div>
   <div class="spacer"></div>
   <div class="actions">
@@ -254,7 +260,8 @@ const S = {
   projects: [],
   selected: new Set(),
   running: false,
-  currentName: null,
+  /** 本次运行中出现过的项目（并发时不止一个） */
+  activeNames: new Set(),
   root: "",
 };
 
@@ -295,7 +302,7 @@ function chip(status) {
 
 function rowHtml(p) {
   const sel = S.selected.has(p.name) ? " sel" : "";
-  const run = S.currentName === p.name ? " running" : "";
+  const run = S.activeNames.has(p.name) ? " running" : "";
   const tags = [];
   if (p.kind === "git") tags.push('<span class="tag src">git</span>');
   if (p.pending) tags.push('<span class="tag">待备份</span>');
@@ -385,12 +392,13 @@ function appendSection(text) {
   box.appendChild(div);
   while (box.childElementCount > 4000) box.removeChild(box.firstElementChild);
   scrollLog();
-  // 高亮当前项目行
-  if (/^\S+\/\S+$/.test(text)) {
-    S.currentName = text;
-    document.querySelectorAll("#rows tr").forEach((tr) => {
-      tr.classList.toggle("running", tr.dataset.name === text);
-    });
+  // 并发时可能有多个项目同时在跑：section 出现就把对应行标为运行中
+  for (const tr of document.querySelectorAll("#rows tr")) {
+    if (tr.dataset.name === text) {
+      S.activeNames.add(text);
+      tr.classList.add("running");
+      break;
+    }
   }
 }
 
@@ -400,8 +408,25 @@ function scrollLog() {
   box.scrollTop = box.scrollHeight;
 }
 
-function setProgress(text) {
-  $("progress").textContent = text || "";
+// 并发时每个项目各占一行：label -> 最新进度文本
+const progressByLabel = new Map();
+
+function renderProgress() {
+  const lines = [];
+  for (const [label, text] of progressByLabel) lines.push((label ? "[" + label + "] " : "") + text);
+  $("progress").textContent = lines.join("\n");
+}
+
+function setProgress(label, text) {
+  const key = label || "";
+  if (text) progressByLabel.set(key, text);
+  else progressByLabel.delete(key);
+  renderProgress();
+}
+
+function clearProgress() {
+  progressByLabel.clear();
+  renderProgress();
 }
 
 function classify(text) {
@@ -414,6 +439,7 @@ function classify(text) {
 // ---------------------------------------------------------------- 运行
 
 function currentOptions() {
+  const conc = Number($("optConcurrency").value);
   return {
     code: $("optCode").checked,
     wiki: $("optWiki").checked,
@@ -421,12 +447,13 @@ function currentOptions() {
     lfs: $("optLfs").checked,
     hash: true,
     deep: $("optDeep").checked,
+    concurrency: Number.isInteger(conc) && conc >= 1 && conc <= 8 ? conc : 2,
   };
 }
 
 function setRunning(on, title) {
   S.running = on;
-  if (!on) S.currentName = null;
+  if (!on) S.activeNames.clear();
   $("stateDot").className = on ? "dot run" : "dot on";
   $("runTitle").textContent = title || (on ? "运行中…" : "就绪");
   document.querySelectorAll("#rows tr").forEach((tr) => tr.classList.remove("running"));
@@ -457,7 +484,7 @@ async function consume(res, label) {
   } catch (err) {
     appendLine("⚠ 日志流中断：" + err, "warn");
   } finally {
-    setProgress("");
+    clearProgress();
     setRunning(false, label ? label + " 结束" : "就绪");
     loadProjects();
   }
@@ -471,13 +498,13 @@ function handleEvent(ev) {
       appendLine("开始于 " + fmtTime(new Date().toISOString()), "sys");
       break;
     case "line":
-      appendLine(ev.text, classify(ev.text));
+      appendLine((ev.label ? "[" + ev.label + "] " : "") + ev.text, classify(ev.text));
       break;
     case "raw":
-      appendLine(ev.text);
+      appendLine((ev.label ? "[" + ev.label + "] " : "") + ev.text);
       break;
     case "progress":
-      setProgress(ev.text);
+      setProgress(ev.label, ev.text);
       break;
     case "section":
       appendSection(ev.text);
@@ -507,10 +534,11 @@ async function run(cmd, only) {
   q.set("lfs", opts.lfs ? "1" : "0");
   q.set("hash", "1");
   q.set("deep", opts.deep ? "1" : "0");
+  q.set("concurrency", String(opts.concurrency));
 
   setRunning(true, cmd === "sync" ? "同步中…" : cmd === "new" ? "同步新项目…" : "校验中…");
   $("log").innerHTML = "";
-  setProgress("");
+  clearProgress();
   try {
     const res = await fetch("/api/run?" + q.toString(), { headers: { accept: "text/event-stream" } });
     if (!res.ok || !res.body) {
@@ -598,7 +626,7 @@ $("btnVerify").onclick = () => run("verify");
 $("btnStop").onclick = stopRun;
 $("btnRefresh").onclick = loadProjects;
 $("btnRepos").onclick = openRepos;
-$("btnClear").onclick = () => { $("log").innerHTML = ""; setProgress(""); };
+$("btnClear").onclick = () => { $("log").innerHTML = ""; clearProgress(); };
 $("reposSave").onclick = saveRepos;
 $("reposCancel").onclick = () => $("reposDlg").close();
 

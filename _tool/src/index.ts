@@ -21,7 +21,7 @@ import {
   toCodeRecord,
 } from "./git.ts";
 import { GitHub, NotFoundError, parseDigest, sha256File, type GhRepo } from "./github.ts";
-import { initLog, log } from "./log.ts";
+import { initLog, log, withLabel } from "./log.ts";
 import {
   applyRepoInfo,
   defaultMeta,
@@ -47,14 +47,18 @@ interface SyncResult {
   releaseBytes: number;
 }
 
-async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+async function runPool<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
   let next = 0;
   const count = Math.max(1, Math.min(limit, items.length));
   const runners = Array.from({ length: count }, async () => {
     for (;;) {
       const index = next++;
       if (index >= items.length) return;
-      await worker(items[index]);
+      await worker(items[index], index);
     }
   });
   await Promise.all(runners);
@@ -374,41 +378,46 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
 
   log.section(`开始同步 ${targets.length} 个项目 → ${cfg.rootDir}`);
   const gh = new GitHub({ token: cfg.token, retries: cfg.retries });
-  const results: SyncResult[] = [];
+  // 按目标下标预分配：并发完成顺序随机，汇总仍按原清单顺序输出
+  const results: Array<SyncResult | null> = new Array(targets.length).fill(null);
 
-  await runPool(targets, cfg.concurrency, async (target) => {
+  await runPool(targets, cfg.concurrency, async (target, index) => {
     const label = sourceLabel(target);
-    log.section(label);
-    if (target.kind === "git") log.info("非 GitHub 来源：只备份 git 仓库代码");
-    try {
-      const r = await syncOne(cfg, gh, target);
-      results.push(r);
-      if (r.status === "ok") log.ok(`${label} 同步完成`);
-      else if (r.status === "gone") log.warn(`${label} 已不可访问`);
-      else log.warn(`${label} 完成但有 ${r.messages.length} 个问题`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log.error(`${label} 同步失败：${msg}`);
-      results.push({
-        label,
-        status: "error",
-        messages: [msg],
-        releases: 0,
-        codeBytes: 0,
-        releaseBytes: 0,
-      });
-    }
+    // 整个项目任务放进标签作用域：并发时日志与 git 进度都自动带 [项目] 前缀
+    await withLabel(label, async () => {
+      log.section(label);
+      if (target.kind === "git") log.info("非 GitHub 来源：只备份 git 仓库代码");
+      try {
+        const r = await syncOne(cfg, gh, target);
+        results[index] = r;
+        if (r.status === "ok") log.ok("同步完成");
+        else if (r.status === "gone") log.warn("已不可访问");
+        else log.warn(`完成但有 ${r.messages.length} 个问题`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error(`同步失败：${msg}`);
+        results[index] = {
+          label,
+          status: "error",
+          messages: [msg],
+          releases: 0,
+          codeBytes: 0,
+          releaseBytes: 0,
+        };
+      }
+    });
   });
 
-  const count = (s: SyncResult["status"]): number => results.filter((r) => r.status === s).length;
-  const codeBytes = results.reduce((s, r) => s + r.codeBytes, 0);
-  const releaseBytes = results.reduce((s, r) => s + r.releaseBytes, 0);
-  const releaseCount = results.reduce((s, r) => s + r.releases, 0);
+  const done = results.filter((r): r is SyncResult => r !== null);
+  const count = (s: SyncResult["status"]): number => done.filter((r) => r.status === s).length;
+  const codeBytes = done.reduce((s, r) => s + r.codeBytes, 0);
+  const releaseBytes = done.reduce((s, r) => s + r.releaseBytes, 0);
+  const releaseCount = done.reduce((s, r) => s + r.releases, 0);
 
   log.section("汇总");
-  log.info(`项目：${results.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}）`);
+  log.info(`项目：${done.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}）`);
   log.info(`release：${releaseCount} 个，代码 ${formatBytes(codeBytes)}，资产 ${formatBytes(releaseBytes)}`);
-  for (const r of results.filter((x) => x.messages.length > 0)) {
+  for (const r of done.filter((x) => x.messages.length > 0)) {
     log.warn(`${r.label}: ${r.messages.join("；")}`);
   }
 
@@ -501,6 +510,7 @@ async function verifyGitRepo(
     ctx.issues.push(`${label}: HEAD 与记录不一致（本地 ${head.slice(0, 8)}，记录 ${expectHead.slice(0, 8)}）`);
   }
   if (!cfg.fsck) return;
+  log.progress(`git fsck${cfg.deep ? " --full" : ""}…`);
   const r = await git(
     [...bound, "fsck", "--no-dangling", "--no-progress", cfg.deep ? "--full" : "--connectivity-only"],
     { cwd: repoDir, timeoutMs: cfg.deep ? 600_000 : 120_000 },
@@ -569,6 +579,12 @@ async function verifyRelease(
     return;
   }
 
+  // 资产级进度：sha256 是最耗时的部分，按项目一行刷新，界面底部能看出推进
+  const totalAssets = (meta.release.items ?? []).reduce((n, item) => n + (item.assets?.length ?? 0), 0);
+  const showProgress = cfg.hashAssets && totalAssets > 0;
+  let checked = 0;
+  if (showProgress) log.progress(`sha256 0/${totalAssets}`);
+
   for (const item of meta.release.items ?? []) {
     const itemDir = join(releaseDir, item.folder);
     const recorded = new Set((item.assets ?? []).map((a) => sanitizeSegment(a.name)));
@@ -602,6 +618,10 @@ async function verifyRelease(
         continue;
       }
       ctx.assets++;
+      checked++;
+      if (showProgress && (checked % 10 === 0 || checked === totalAssets)) {
+        log.progress(`sha256 ${checked}/${totalAssets}`);
+      }
       if (!cfg.hashAssets) continue;
       const baseline = parseDigest(asset.digest ?? null) ?? asset.sha256 ?? null;
       if (!baseline) {
@@ -626,49 +646,88 @@ async function verifyRelease(
 
 async function cmdVerify(cfg: Config): Promise<void> {
   const dirs = findProjectDirs(cfg.rootDir);
-  const ctx: VerifyContext = { issues: [], warnings: [], assets: 0, hashed: 0, noBaseline: 0 };
-  const names: string[] = [];
   const onlyKeys = new Set(
     cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
   );
 
+  // 读 meta 是本地小文件，先串行筛出任务；真正的校验（fsck / sha256）按项目并行。
+  // 每个项目只读自己的目录，互不干扰；结果按项目顺序合并，输出顺序与串行时一致。
+  const jobs: Array<{ dir: string; meta: ProjectMeta; name: string }> = [];
+  const loadIssues: string[] = [];
   for (const dir of dirs) {
     let meta: ProjectMeta;
     try {
       meta = readMeta(dir)!;
     } catch (err) {
-      ctx.issues.push(`${dir}: meta.json 无法读取：${String(err)}`);
+      loadIssues.push(`${dir}: meta.json 无法读取：${String(err)}`);
       continue;
     }
     if (onlyKeys.size > 0 && !onlyKeys.has(sourceKey({ host: meta.id.host, path: meta.id.path }))) continue;
-    const name = sourceLabel(meta.id);
-    names.push(name);
-
-    // ---------- code ----------
-    if (cfg.includeCode && meta.code.status !== "none") {
-      const codeDir = join(dir, "code");
-      await verifyGitRepo(`${name} code`, codeDir, meta.code.head, cfg, ctx);
-      if (cfg.deep && cfg.fsck && existsSync(join(codeDir, ".git"))) {
-        await verifyDeepCode(name, codeDir, meta, ctx);
-      }
-    }
-
-    // ---------- wiki ----------
-    if (cfg.includeWiki) {
-      const wikiDir = join(dir, "wiki");
-      const recorded = meta.wiki.status === "ok" || meta.wiki.status === "partial";
-      if (recorded) {
-        await verifyGitRepo(`${name} wiki`, wikiDir, meta.wiki.head, cfg, ctx);
-      } else if (existsSync(join(wikiDir, ".git"))) {
-        ctx.warnings.push(`${name}: 存在未记录的 wiki 目录（meta.wiki.status=${meta.wiki.status}）`);
-      }
-    }
-
-    // ---------- release ----------
-    if (cfg.includeRelease) await verifyRelease(dir, name, meta, cfg, ctx);
+    jobs.push({ dir, meta, name: sourceLabel(meta.id) });
   }
 
-  log.section(`校验完成：${names.length} 个项目`);
+  const slots: VerifyContext[] = new Array(jobs.length);
+  let finished = 0;
+  await runPool(jobs, cfg.concurrency, async (job, index) => {
+    const ctx: VerifyContext = { issues: [], warnings: [], assets: 0, hashed: 0, noBaseline: 0 };
+    const { dir, meta, name } = job;
+    try {
+      await withLabel(name, async () => {
+        // ---------- code ----------
+        if (cfg.includeCode && meta.code.status !== "none") {
+          log.info("校验 code…");
+          const codeDir = join(dir, "code");
+          await verifyGitRepo(`${name} code`, codeDir, meta.code.head, cfg, ctx);
+          if (cfg.deep && cfg.fsck && existsSync(join(codeDir, ".git"))) {
+            await verifyDeepCode(name, codeDir, meta, ctx);
+          }
+        }
+
+        // ---------- wiki ----------
+        if (cfg.includeWiki) {
+          const wikiDir = join(dir, "wiki");
+          const recorded = meta.wiki.status === "ok" || meta.wiki.status === "partial";
+          if (recorded) {
+            log.info("校验 wiki…");
+            await verifyGitRepo(`${name} wiki`, wikiDir, meta.wiki.head, cfg, ctx);
+          } else if (existsSync(join(wikiDir, ".git"))) {
+            ctx.warnings.push(`${name}: 存在未记录的 wiki 目录（meta.wiki.status=${meta.wiki.status}）`);
+          }
+        }
+
+        // ---------- release ----------
+        if (cfg.includeRelease) {
+          log.info("校验 release…");
+          await verifyRelease(dir, name, meta, cfg, ctx);
+        }
+
+        finished++;
+        log.ok(`校验完成（${finished}/${jobs.length}）`);
+      });
+    } catch (err) {
+      // 单个项目异常不影响其他项目：记为本项目的问题
+      ctx.issues.push(`${name}: 校验时异常：${err instanceof Error ? err.message : String(err)}`);
+    }
+    slots[index] = ctx;
+  });
+
+  const ctx: VerifyContext = {
+    issues: [...loadIssues],
+    warnings: [],
+    assets: 0,
+    hashed: 0,
+    noBaseline: 0,
+  };
+  for (const slot of slots) {
+    if (!slot) continue;
+    ctx.issues.push(...slot.issues);
+    ctx.warnings.push(...slot.warnings);
+    ctx.assets += slot.assets;
+    ctx.hashed += slot.hashed;
+    ctx.noBaseline += slot.noBaseline;
+  }
+
+  log.section(`校验完成：${jobs.length} 个项目`);
   log.info(
     `release 资产：${ctx.assets} 个${cfg.hashAssets ? `，sha256 校验 ${ctx.hashed} 个` : "（已跳过 sha256）"}`,
   );

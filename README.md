@@ -71,6 +71,7 @@ Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`
 - 项目列表：来源（GitHub / git）、code / wiki / release 状态、占用大小、最后同步时间；有问题的项目带 ⚠，鼠标悬停看原因；
 - 按钮：同步全部、同步选中（先勾选项目）、只同步新项目、校验完整、停止；
 - 阶段开关：代码 / wiki / release / LFS / 深度校验，对应命令行的 `--no-*` 与 `--deep`；
+- 并发：默认同时处理 2 个项目（对应 `--concurrency`，可在 1~8 之间改）。并发时日志每行带 `[项目]` 前缀，底部的 git 进度按项目分行显示；
 - 实时日志：直接看 git 输出与下载进度，运行期间每 3 秒刷新一次项目状态；
 - 「编辑清单」直接改 `repos.txt`，保存后未备份的条目显示为「待备份」，可一键补跑。
 
@@ -164,14 +165,15 @@ bun run src/index.ts sync --help
 --no-hash                同步时跳过 sha256 记录（默认记录并校验）
 --deep                   verify 时做深度校验（fsck --full、工作区/submodule/LFS）
 --no-fsck                verify 时跳过 git 对象库检查
---concurrency <n>        项目级并发（默认 1）
---asset-concurrency <n>  release 资产并发（默认 4）
+--concurrency <n>        项目级并发，默认 2（1~8）
+--asset-concurrency <n>  release 资产并发，默认 4（1~16）
 --force                  目录已存在但没有 meta.json 时强制接管
 --dry-run                只打印计划
 ```
 
 ## 注意事项
 
+- **并发边界**：`--concurrency` 只并行不同的项目，同一个项目内部（code → wiki → release）始终串行，`meta.json` 也是每个项目单独写入，互不干扰。但同一个项目同时跑两个进程会撞 `index.lock` / 临时文件，所以不要同时多开 bat 或在界面之外再跑一份 CLI；界面本身用单任务锁避免这一点。
 - **Windows 路径长度**：所有 git 调用带 `core.longpaths=true`；仍建议开启系统长路径支持。
 - **Windows 非法文件名**：wiki 里常见 `C-API:-x.md` 这类含 `:` 的文件名。脚本会尽量检出合法文件，非法文件跳过并在 `meta.json` 的 `wiki.error` / `errors` 里写明；对象库完整，随时可用 `git show <ref>:<文件>` 读取。以 `X:` 开头的路径连 index 都无法记录（Git 视为盘符），属于极少数情况。
 - **token 安全**：token 通过 `GIT_CONFIG_*` 环境变量传给 git，不进命令行、不写入 `.git/config`；日志会脱敏。非 GitHub 来源一律不注入 token，避免把 GitHub 凭证发给第三方主机。

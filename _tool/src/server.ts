@@ -190,6 +190,8 @@ interface RunOptions {
   lfs: boolean;
   hash: boolean;
   deep: boolean;
+  /** 项目级并发（1~8） */
+  concurrency: number;
 }
 
 interface Subscriber {
@@ -226,7 +228,8 @@ class RunState {
 
   emit(ev: unknown): void {
     this.buffer.push(ev);
-    if (this.buffer.length > 500) this.buffer.shift();
+    // 并发后日志量成倍增加：缓冲调大，刷新页面回放时不至于丢掉开头
+    if (this.buffer.length > 2000) this.buffer.shift();
     for (const sub of this.subscribers) sub.send(ev);
   }
 
@@ -236,11 +239,22 @@ class RunState {
   }
 }
 
+/** 拆出子进程日志行开头的 `[项目] ` 前缀；没有前缀时 label 为空串 */
+function splitLabel(line: string): { label: string; text: string } {
+  const m = /^\[([^\]]{1,120})\] (.*)$/.exec(line);
+  return m ? { label: m[1], text: m[2] } : { label: "", text: line };
+}
+
+interface ProgressSlot {
+  text: string;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 /** 把 chunk 切成行：`\r` 结尾视为进度刷新，`\n` / `\r\n` 视为普通换行 */
 class LineSink {
   private buf = "";
-  private progressPending: string | null = null;
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  /** 每个项目一个进度槽：并发时各自的进度互不覆盖，前端按 label 分行显示 */
+  private readonly pending = new Map<string, ProgressSlot>();
 
   constructor(private readonly run: RunState) {}
 
@@ -253,49 +267,66 @@ class LineSink {
       const sep = m[2];
       this.buf = this.buf.slice(m[0].length);
       if (!line.trim()) continue;
-      if (sep === "\r") this.progress(line);
-      else this.line(line);
+      const { label, text: body } = splitLabel(line);
+      if (sep === "\r") this.progress(label, body);
+      else this.line(label, body);
     }
     // 没有换行的超长片段（罕见）直接当一行发掉，避免无限膨胀
     if (this.buf.length > 8192) {
-      this.line(this.buf);
+      const { label, text: body } = splitLabel(this.buf);
+      this.line(label, body, true);
       this.buf = "";
     }
   }
 
   flush(): void {
-    if (this.buf.trim()) this.line(this.buf, true);
-    this.buf = "";
-    const p = this.progressPending;
-    this.progressPending = null;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    if (this.buf.trim()) {
+      const { label, text } = splitLabel(this.buf);
+      this.line(label, text, true);
     }
-    if (p) this.run.emit({ type: "progress", text: p });
-    // 清除前端残留的进度行
-    this.run.emit({ type: "progress", text: "" });
+    this.buf = "";
+    // 收尾时把每个项目最后的进度刷出去（前端在流结束时会统一清空）
+    for (const [label, slot] of this.pending) {
+      if (slot.timer) clearTimeout(slot.timer);
+      slot.timer = null;
+      if (slot.text) this.run.emit({ type: "progress", label: label || null, text: slot.text });
+    }
+    this.pending.clear();
   }
 
-  private progress(line: string): void {
-    this.progressPending = line;
-    if (this.timer) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      const p = this.progressPending;
-      this.progressPending = null;
-      if (p) this.run.emit({ type: "progress", text: p });
+  private progress(label: string, line: string): void {
+    let slot = this.pending.get(label);
+    if (!slot) {
+      slot = { text: "", timer: null };
+      this.pending.set(label, slot);
+    }
+    slot.text = line;
+    if (slot.timer) return;
+    slot.timer = setTimeout(() => {
+      slot.timer = null;
+      const text = slot.text;
+      slot.text = "";
+      if (text) this.run.emit({ type: "progress", label: label || null, text });
     }, 200);
   }
 
-  private line(text: string, raw = false): void {
-    this.progressPending = null;
+  private line(label: string, text: string, raw = false): void {
+    // 该项目出现普通行时清掉它自己的进度；其他项目的进度不受影响
+    const slot = this.pending.get(label);
+    if (slot) {
+      if (slot.timer) clearTimeout(slot.timer);
+      slot.timer = null;
+      if (slot.text) {
+        slot.text = "";
+        this.run.emit({ type: "progress", label: label || null, text: "" });
+      }
+    }
     const trimmed = text.trimEnd();
     if (trimmed.startsWith("===")) {
       this.run.emit({ type: "section", text: trimmed.replace(/^=+\s*/, "").replace(/\s*=+$/, "") });
       return;
     }
-    this.run.emit({ type: raw ? "raw" : "line", text: trimmed });
+    this.run.emit({ type: raw ? "raw" : "line", text: trimmed, label: label || null });
   }
 }
 
@@ -310,6 +341,8 @@ function buildArgs(cmd: string, only: string[], opts: RunOptions): string[] {
     if (!opts.hash) args.push("--no-hash");
     if (opts.deep) args.push("--deep");
   }
+  // 界面的「并发」只对项目级生效；资产并发沿用 CLI 默认值
+  args.push("--concurrency", String(opts.concurrency));
   return args;
 }
 
@@ -486,6 +519,8 @@ function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOption
     const v = url.searchParams.get(key);
     return v === null ? fallback : v === "1";
   };
+  const concNum = Number(url.searchParams.get("concurrency") ?? "");
+  const concurrency = Number.isInteger(concNum) && concNum >= 1 && concNum <= 8 ? concNum : 2;
   const opts: RunOptions = {
     code: flag("code", true),
     wiki: flag("wiki", true),
@@ -493,6 +528,7 @@ function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOption
     lfs: flag("lfs", true),
     hash: flag("hash", true),
     deep: flag("deep", false),
+    concurrency,
   };
   return { cmd, only, opts };
 }
