@@ -204,6 +204,9 @@ export class GitHub {
 // 资产下载
 // ---------------------------------------------------------------------------
 
+/** 确定性错误：重试也不会变（如 300 歧义、4xx 客户端错误），下载器应立即失败 */
+class NoRetryError extends Error {}
+
 export interface DownloadOptions {
   token: string | null;
   retries: number;
@@ -311,7 +314,17 @@ export async function downloadFile(
 
       if (!resp.ok) {
         const body = (await resp.text()).slice(0, 300);
-        throw new Error(`HTTP ${resp.status} ${resp.statusText} ${body}`);
+        const detail = `HTTP ${resp.status} ${resp.statusText} ${body}`;
+        if (resp.status === 300) {
+          throw new NoRetryError(
+            `${detail}\n原因：该 tag 与分支同名，GitHub 无法判定下载哪份源码；地址应使用 refs/tags/<tag> 形式显式指定`,
+          );
+        }
+        // 4xx（408 请求超时、429 限流除外）是确定性错误，重试没有意义
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
+          throw new NoRetryError(detail);
+        }
+        throw new Error(detail);
       }
       if (!resp.body) throw new Error("响应没有 body");
 
@@ -337,6 +350,8 @@ export async function downloadFile(
       return await finalize();
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
+      // 确定性错误直接失败，不白白重试
+      if (err instanceof NoRetryError) throw err;
       if (attempt < opts.retries) {
         const wait = 1000 * 2 ** attempt;
         log.warn(`下载失败（${lastError.message}），${wait}ms 后重试 ${attempt + 1}/${opts.retries}：${dest}`);

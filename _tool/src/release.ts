@@ -55,6 +55,21 @@ async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promis
   await Promise.all(runners);
 }
 
+/**
+ * GitHub release 的 zipball_url / tarball_url 用的是**裸 tag 名**，
+ * 形如 https://api.github.com/repos/o/r/zipball/v1.0.0。
+ * 若仓库同时存在同名分支，GitHub 无法判定要 branch 还是 tag，直接返回
+ * HTTP 300 Multiple Choices，源码归档必然下载失败（fetch 不会跟随 300）。
+ * 这里把 ref 段显式换成 refs/tags/<tag> 消歧（实测返回 303，可正常跟随）。
+ */
+function archiveUrlWithTagRef(url: string | undefined, tag: string): string | undefined {
+  if (!url) return undefined;
+  if (url.includes("/refs/tags/")) return url;
+  const m = /^(.+?\/(?:zipball|tarball))\//i.exec(url);
+  if (!m) return url;
+  return `${m[1]}/refs/tags/${encodeURIComponent(tag)}`;
+}
+
 /** 给 tag 分配一个本地唯一的文件夹名 */
 function allocateFolder(tag: string, used: Map<string, string>): string {
   const base = sanitizeSegment(tag) || "_";
@@ -170,13 +185,22 @@ export async function syncReleases(opts: ReleaseSyncOptions): Promise<ReleaseSta
     }
 
     // GitHub 网页上的 “Source code (zip) / (tar.gz)”：API 的 zipball/tarball
+    // 注意：release 返回的地址是裸 tag 名，tag 与分支同名时 GitHub 返回 300，必须显式 refs/tags
     const sourceArchives: Array<{
       name: string;
       url: string | undefined;
       kind: "source-zip" | "source-tar";
     }> = [
-      { name: "source-code.zip", url: rel.zipball_url, kind: "source-zip" },
-      { name: "source-code.tar.gz", url: rel.tarball_url, kind: "source-tar" },
+      {
+        name: "source-code.zip",
+        url: archiveUrlWithTagRef(rel.zipball_url, rel.tag_name),
+        kind: "source-zip",
+      },
+      {
+        name: "source-code.tar.gz",
+        url: archiveUrlWithTagRef(rel.tarball_url, rel.tag_name),
+        kind: "source-tar",
+      },
     ];
     for (const arc of sourceArchives) {
       if (!arc.url) continue;
