@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs, printHelp, type Config } from "./config.ts";
 import {
+  BudgetExceededError,
   checkoutBranch,
   cloneRepo,
   detectDefaultBranch,
@@ -16,9 +17,12 @@ import {
   inspectRepo,
   pinHead,
   repoGitArgs,
+  repoProgress,
   syncLfs,
+  syncPhase,
   syncSubmodules,
   toCodeRecord,
+  type FetchOutcome,
 } from "./git.ts";
 import { GitHub, NotFoundError, parseDigest, sha256File, type GhRepo } from "./github.ts";
 import { initLog, log, withLabel } from "./log.ts";
@@ -218,20 +222,29 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
   const gitToken = target.kind === "github" ? cfg.token : null;
 
   // ---------- code ----------
+  const codeDir = join(projectDir, "code");
   if (cfg.includeCode) {
-    const codeDir = join(projectDir, "code");
     try {
       const hasGit = existsSync(join(codeDir, ".git"));
       const oldHead = hasGit ? await getHead(codeDir) : null;
       const cloneUrl = meta.url.git || target.gitUrl;
+      let fetchOutcome: FetchOutcome | null = null;
+      const budgetMs = cfg.timeBudgetSec > 0 ? cfg.timeBudgetSec * 1000 : 0;
+      const netOpts = {
+        token: gitToken,
+        budgetMs,
+        partial: cfg.partial,
+        deepenStep: cfg.deepenStep,
+        retries: cfg.retries,
+      };
 
       if (!hasGit) {
-        log.info("克隆代码仓库（含全部历史与分支）…");
-        await cloneRepo(codeDir, cloneUrl, { projectDir, token: gitToken });
+        log.info("克隆代码仓库（渐进式：先结构后内容，可中断续跑）…");
+        await cloneRepo(codeDir, cloneUrl, { projectDir, ...netOpts });
       } else {
         log.info("更新代码仓库…");
-        await fetchRepo(codeDir, {
-          token: gitToken,
+        fetchOutcome = await fetchRepo(codeDir, {
+          ...netOpts,
           withPrs: cfg.withPrs && target.kind === "github",
         });
       }
@@ -242,12 +255,21 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
         if (setHead.code !== 0) log.debug(`remote set-head 失败（忽略）：${setHead.stderr.trim()}`);
       }
 
+      // partial clone 未补齐时跳过 checkout：否则 checkout 会对每个缺失 blob
+      // 单独发起一次按需下载，在弱网下等于雪崩
+      const phase = await syncPhase(codeDir);
+      const infoPre = await repoProgress(codeDir);
+      const incomplete = phase !== "done";
+      if (infoPre.partial && incomplete) {
+        log.warn("对象尚未补齐（阶段 " + phase + "），本次跳过工作区检出；下次运行继续补齐");
+      }
+
       const branch =
         repoInfo?.default_branch ??
         (await detectDefaultBranch(codeDir)) ??
         meta.code.defaultBranch;
       let checkoutOk = true;
-      if (branch) {
+      if (branch && !(infoPre.partial && incomplete)) {
         const co = await checkoutBranch(codeDir, branch, gitToken);
         if (!co.ok) {
           checkoutOk = false;
@@ -259,44 +281,81 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
           });
           log.warn(`工作区未完整检出：${co.error ?? `${co.missing} 个文件受 Windows 文件名限制`}`);
         }
-      } else {
+      } else if (!branch) {
         log.warn("无法确定默认分支，跳过工作区对齐");
       }
 
-      log.info("更新 submodule…");
-      const sub = await syncSubmodules(codeDir, gitToken);
-      const lfs = cfg.includeLfs
-        ? await syncLfs(codeDir)
-        : { used: false, status: "skipped" as const };
+      if (incomplete) {
+        log.warn("代码备份尚未完成（弱网渐进式拉取进行中），submodule/LFS 本次跳过");
+      } else {
+        log.info("更新 submodule…");
+        const sub = await syncSubmodules(codeDir, gitToken);
+        const lfs = cfg.includeLfs
+          ? await syncLfs(codeDir)
+          : { used: false, status: "skipped" as const };
 
-      const info = await inspectRepo(codeDir);
-      if (oldHead && info.head && oldHead !== info.head) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        await pinHead(codeDir, oldHead, stamp);
-        meta.headHistory = [
-          ...(meta.headHistory ?? []),
-          { at: now(), sha: oldHead },
-        ].slice(-50);
+        const info = await inspectRepo(codeDir);
+        if (oldHead && info.head && oldHead !== info.head) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+          await pinHead(codeDir, oldHead, stamp);
+          meta.headHistory = [
+            ...(meta.headHistory ?? []),
+            { at: now(), sha: oldHead },
+          ].slice(-50);
+        }
+
+        meta.code = toCodeRecord(info, lfs, checkoutOk ? "ok" : "partial");
+        if (fetchOutcome && fetchOutcome.rewrites.length > 0) {
+          meta.code.rewrite = { at: now(), refs: fetchOutcome.rewrites };
+          const forced = fetchOutcome.rewrites.filter((r) => r.forced);
+          if (forced.length > 0) {
+            errors.push({
+              at: now(),
+              stage: "code",
+              message: `历史被回退（force push）：${forced.map((r) => r.ref).join(", ")}；旧提交已保留在 refs/backup/`,
+            });
+          }
+        }
+        meta.submodules = sub;
+
+        if (sub.status === "partial" || sub.status === "error") {
+          errors.push({
+            at: now(),
+            stage: "submodule",
+            message: sub.failed.length > 0 ? `未完成：${sub.failed.join(", ")}` : "submodule 更新不完整",
+          });
+        }
+        if (lfs.status === "error" || lfs.status === "partial") {
+          errors.push({ at: now(), stage: "lfs", message: lfs.error ?? "LFS 同步不完整" });
+        }
       }
 
-      meta.code = toCodeRecord(info, lfs, checkoutOk ? "ok" : "partial");
-      meta.submodules = sub;
-
-      if (sub.status === "partial" || sub.status === "error") {
-        errors.push({
-          at: now(),
-          stage: "submodule",
-          message: sub.failed.length > 0 ? `未完成：${sub.failed.join(", ")}` : "submodule 更新不完整",
-        });
-      }
-      if (lfs.status === "error" || lfs.status === "partial") {
-        errors.push({ at: now(), stage: "lfs", message: lfs.error ?? "LFS 同步不完整" });
+      if (incomplete) {
+        const info = await inspectRepo(codeDir);
+        meta.code = {
+          ...toCodeRecord(info, meta.code.lfs, "partial"),
+          error: `渐进式拉取未完成（阶段 ${phase}），进度已保存，下次运行继续`,
+        };
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push({ at: now(), stage: "code", message: msg });
-      meta.code = { ...meta.code, status: "error", lastSyncAt: now(), error: msg };
-      log.error(`代码同步失败：${msg}`);
+      if (err instanceof BudgetExceededError) {
+        const prog = await repoProgress(codeDir).catch(() => null);
+        meta.code = {
+          ...meta.code,
+          status: "partial",
+          lastSyncAt: now(),
+          shallow: prog?.shallow,
+          partial: prog?.partial,
+          commits: prog?.commits,
+          error: "本次运行已到时间预算，进度已保存，下次运行从断点继续",
+        };
+        log.warn("已到时间预算：代码备份未完成，进度已保存；下次运行会从断点继续");
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push({ at: now(), stage: "code", message: msg });
+        meta.code = { ...meta.code, status: "error", lastSyncAt: now(), error: msg };
+        log.error(`代码同步失败：${msg}`);
+      }
     }
   }
 
@@ -508,6 +567,11 @@ async function verifyGitRepo(
     ctx.issues.push(`${label}: 读不到 HEAD（空仓库或引用损坏）`);
   } else if (expectHead && head !== expectHead) {
     ctx.issues.push(`${label}: HEAD 与记录不一致（本地 ${head.slice(0, 8)}，记录 ${expectHead.slice(0, 8)}）`);
+  }
+  // 浅克隆 = 历史尚未拉全（弱网渐进式拉取进行中），按警告提示而非损坏
+  const shallowR = await git([...bound, "rev-parse", "--is-shallow-repository"], { cwd: repoDir });
+  if (shallowR.code === 0 && shallowR.stdout.trim() === "true") {
+    ctx.warnings.push(`${label}: 仓库为浅克隆（历史未拉全），下次 sync 会从断点继续加深`);
   }
   if (!cfg.fsck) return;
   log.progress(`git fsck${cfg.deep ? " --full" : ""}…`);

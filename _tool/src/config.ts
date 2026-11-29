@@ -20,6 +20,12 @@ export interface Config {
   includeRelease: boolean;
   includeLfs: boolean;
   withPrs: boolean;
+  /** 单次运行的时间预算（秒），0 表示不限。到点保存进度后退出，下次继续 */
+  timeBudgetSec: number;
+  /** partial clone 策略：auto=先结构后内容；on=强制；off=只做浅克隆加深 */
+  partial: "auto" | "on" | "off";
+  /** 每段 deepen 的初始提交步长 */
+  deepenStep: number;
   /** verify 时是否做 sha256 全量校验（默认开启，--no-hash 关闭） */
   hashAssets: boolean;
   /** verify 时做全量 git fsck（默认只做连通性检查） */
@@ -121,6 +127,9 @@ export function parseArgs(argv: string[]): Config {
     includeRelease: true,
     includeLfs: true,
     withPrs: false,
+    timeBudgetSec: 0,
+    partial: "auto",
+    deepenStep: 200,
     hashAssets: true,
     deep: false,
     fsck: true,
@@ -185,6 +194,21 @@ export function parseArgs(argv: string[]): Config {
         break;
       case "--with-prs":
         cfg.withPrs = true;
+        break;
+      case "--time-budget":
+        cfg.timeBudgetSec = intFlag(next(), 0, 0);
+        break;
+      case "--partial":
+        {
+          const v = next();
+          if (v !== "auto" && v !== "on" && v !== "off") {
+            throw new Error(`--partial 只接受 auto / on / off，收到：${v}`);
+          }
+          cfg.partial = v;
+        }
+        break;
+      case "--deepen-step":
+        cfg.deepenStep = intFlag(next(), 200, 10, 2000);
         break;
       case "--hash":
         cfg.hashAssets = true;
@@ -277,6 +301,11 @@ export function printHelp(): void {
   --no-release              跳过 release（仅 GitHub）
   --no-lfs                  跳过 Git LFS 对象
   --with-prs                额外拉取 refs/pull/*（仅 GitHub，体积可能很大）
+  --time-budget <秒>        单次运行的时间预算，默认 0（不限）。到点后不再启动新段、
+                            保存进度并退出，下次从断点继续；已启动的段会跑完
+  --partial <mode>          partial clone 策略：auto（默认，先拉结构再按大小补内容）、
+                            on（强制）、off（只做浅克隆逐步加深）
+  --deepen-step <n>         浅克隆每次加深的提交数，默认 200（10~2000，成功自动翻倍）
   --hash                    兼容旧用法（现默认记录 sha256，用 --no-hash 关闭）
   --no-hash                 verify 时跳过 sha256 校验，只查存在性与大小
   --deep                    verify 时做全量 git fsck，并检查 LFS、submodule、工作区缺失文件

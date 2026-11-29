@@ -46,6 +46,23 @@ export interface ReleaseRecord {
 
 export type StageStatus = "ok" | "partial" | "error" | "absent" | "none" | "skipped";
 
+/** 一个被覆盖/移动/消失的引用，来自 fetch 前后对比或 ls-remote */
+export interface RefRewrite {
+  /** 原 ref 名，如 refs/remotes/origin/master */
+  ref: string;
+  oldSha: string;
+  /** null 表示远程已不存在该 ref（分支/tag 被删） */
+  newSha: string | null;
+  /** true = 非快进覆盖（force push / 回退）；false = 远程删除 */
+  forced: boolean;
+}
+
+/** 最近一次检测到的历史改写（force push / 回退 / 远程删除） */
+export interface RewriteRecord {
+  at: string;
+  refs: RefRewrite[];
+}
+
 export interface CodeRecord {
   status: StageStatus;
   head?: string | null;
@@ -55,9 +72,17 @@ export interface CodeRecord {
   tags?: number;
   /** git count-objects -v 的 size-pack，单位 KiB */
   sizePackKb?: number;
+  /** 历史是否仍为浅克隆（渐进式拉取未完成时） */
+  shallow?: boolean;
+  /** 是否为 partial clone（部分 blob 可能未下载） */
+  partial?: boolean;
+  /** 当前已有提交数 */
+  commits?: number;
   lfs: { used: boolean; status: StageStatus; error?: string };
   lastSyncAt?: string;
   error?: string;
+  /** 历史被回退/清空的告警（旧提交已 pin 到 refs/backup/） */
+  rewrite?: RewriteRecord | null;
 }
 
 export interface SubmoduleRecord {

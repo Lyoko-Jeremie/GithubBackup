@@ -84,7 +84,8 @@ Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`
 | 行为 | 说明 |
 |---|---|
 | **只增不删** | `fetch` 不带 `--prune`：远程删除的分支/tag 本地保留；作者删除的 release 文件夹也保留 |
-| **旧提交保护** | 每次 fetch 前后对比 refs，被覆盖或移动的旧引用写入 `refs/backup/<时间戳>/`，旧 HEAD 另存 `refs/backup/head-*`，避免被 gc |
+| **旧提交保护** | fetch 前先用 `ls-remote` 对比远程，被覆盖/删除的本地引用立即写入 `refs/backup/<时间戳>/`；fetch 后再对比一次兜底；旧 HEAD 另存 `refs/backup/head-*`，避免被 gc |
+| **回退告警** | fetch 后若分支不是快进（force push / 回退），记录到 `meta.code.rewrite`，界面标「历史回退」；旧提交仍在 `refs/backup/` |
 | **强制对齐** | 更新时 `fetch` 后把默认分支 `checkout -f` 到 `origin/<默认分支>`，工作区始终镜像远程 |
 | **Windows 文件名兜底** | 仓库含 `:`、`?` 等 Windows 不允许的文件名时，改用 `ls-tree` + `update-index` 自行建立 index，再选择性检出合法路径；无法落盘的文件标 `skip-worktree`，git 对象库与 index 仍完整，可用 `git show <ref>:<文件>` 取内容 |
 | **submodule 精确对齐** | `git submodule update --init --recursive`（不带 `--remote`），取父仓库最新提交所 pin 的 commit |
@@ -93,6 +94,25 @@ Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`
 | **release** | 仅 GitHub：API 列全部 release，按 tag 建目录，流式下载资产；下载完成先校验大小与 sha256，通过才落盘，`.part` 断点续传；远程 digest 与本地记录不一致时重下；每个资产记录 sha256 基准 |
 | **源码归档** | 仅 GitHub：每个 release 同时下载网页上的 `Source code (zip)` / `(tar.gz)`（API 的 zipball/tarball），存为 `source-code.zip` / `source-code.tar.gz`，同样校验并记录大小与 sha256 |
 | **非 GitHub 来源** | 只备份 git 仓库代码（全历史/全分支/tag/submodule/LFS），不调用任何平台 API，也不备份 wiki/release；GitHub token 不会发送给第三方主机 |
+| **弱网 / 超大仓库** | clone/fetch 拆成多段渐进式拉取：先拉各分支最新快照（`--depth=1` + `--filter=blob:none`），再逐段 `--deepen` 加深历史，最后按 blob 大小分档补齐内容。每段成功即落盘，断开或到时间预算只重试当前段；下次运行从 `.git/gb-sync.json` 记录的位置继续，不用从头 clone |
+
+### 删库 / force push 之后怎么恢复
+
+远程仓库被 force push 回退、甚至被替换成只有一个 README 的孤儿空库时，只要该仓库至少成功备份过一次，旧提交仍被 `refs/backup/` 引用，不会被 gc：
+
+```bash
+# 1) 看被保护的历史
+cd code
+git log --all --oneline refs/backup/
+
+# 2) 把旧分支恢复成可用的本地分支（时间戳用 refs/backup/ 下的目录名）
+git branch rescue refs/backup/<时间戳>/remotes/origin/master
+
+# 3) 需要看旧内容时
+git worktree add ../old-backup rescue
+```
+
+界面在检测到非快进覆盖时会在项目名后标「历史回退」，悬停可看时间与涉及的引用。远程仓库本身已删除（API 404）时，工具直接标记 `gone`，不会改动本地备份。
 
 ## 校验（verify）
 
@@ -162,6 +182,10 @@ bun run src/index.ts sync --help
 --only <target>          只处理指定项目：owner/repo 或 git URL（可重复/逗号分隔）
 --no-code / --no-wiki / --no-release / --no-lfs
 --with-prs               额外拉取 refs/pull/*（仅 GitHub，仓库可能暴涨，默认关）
+--time-budget <秒>       单次同步的时间预算，默认 0（不限）；到点保存进度退出，下次继续
+                         （只控制“是否启动新段”，已启动的段会跑完）
+--partial <mode>         partial clone 策略：auto（默认）/ on / off
+--deepen-step <n>        浅克隆每次加深的提交数，默认 200（10~2000，成功自动翻倍）
 --no-hash                同步时跳过 sha256 记录（默认记录并校验）
 --deep                   verify 时做深度校验（fsck --full、工作区/submodule/LFS）
 --no-fsck                verify 时跳过 git 对象库检查
@@ -180,3 +204,5 @@ bun run src/index.ts sync --help
 - **鉴权**：非 GitHub 来源如果要求登录，请自行配置 SSH key 或全局 git 凭据（如 `~/.git-credentials`），本工具不会代管。
 - **不备份的范围**：issues、PR 讨论、Actions artifacts、GitHub Packages。非 GitHub 来源目前只备份 git 代码（含 submodule/LFS），wiki/release 暂不支持；这些需要各平台 API 且体积/成本高，如有需要可另做。
 - **磁盘**：完整历史 + 全部 release 资产可能很大，建议先 `--dry-run` 或先用 `list` 估算。`list` 里的「代码」按 git pack 大小统计（不含工作区检出文件），实际占用会更大。
+- **弱网断点续跑**：首次 clone 不再是一次性大传输。若网络只有几十 KB/s，可加 `--time-budget 3600`（每次跑 1 小时后主动退出），之后反复运行同一条命令即可接着拉；进度写在 `code/.git/gb-sync.json`，中途被强杀也不丢已下载对象。预算只决定“是否启动新段”，当前段会跑完再退——否则弱网下可能永远卡在同一段。未完成的项目 `meta.code.status` 记为 `partial`，并带 `shallow`/`partial`/`commits` 字段；此时不会 checkout 工作区，避免触发逐个文件按需下载。服务器不支持 filter 时自动回退为完整对象拉取，只是单段更大。
+- **自动 gc 已禁用**：所有 git 调用都带 `gc.auto=0` / `maintenance.auto=false`，避免超大仓库在 fetch 后自动 gc 耗时不可控、或后台 gc 与下一次同步撞锁。旧提交由 `refs/backup/` 保护，不依赖 gc；需要整理磁盘时，在确认引用完整后手动执行 `git gc` 即可。

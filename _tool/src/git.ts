@@ -11,16 +11,26 @@
  *    index 与对象库保持完整，只跳过无法落盘的文件。
  */
 
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { log, StreamWriter } from "./log.ts";
 import { isWindowsSafePath } from "./paths.ts";
-import type { CodeRecord, StageStatus, SubmoduleRecord } from "./types.ts";
+import type { CodeRecord, RefRewrite, StageStatus, SubmoduleRecord } from "./types.ts";
 
 export interface GitResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** 是否因 timeoutMs 被本工具主动终止（未完成） */
+  timedOut?: boolean;
+}
+
+/** 本次运行的时间预算用尽：已完成的段落已落盘，下次可继续 */
+export class BudgetExceededError extends Error {
+  constructor(message = "已达到本次运行的时间预算，已完成部分已保留，可再次运行继续") {
+    super(message);
+    this.name = "BudgetExceededError";
+  }
 }
 
 interface GitOptions {
@@ -43,6 +53,18 @@ const COMMON_ARGS = [
   "credential.helper=",
   "-c",
   "advice.detachedHead=false",
+  // 弱网假死检测：连续 120 秒低于 1KB/s 视为连接已死，让 git 自己失败并重试，
+  // 避免一个 fetch 无限挂住（正常弱网几十 KB/s 不受影响）
+  "-c",
+  "http.lowSpeedLimit=1000",
+  "-c",
+  "http.lowSpeedTime=120",
+  // 禁用自动 gc：备份依赖 refs/backup/ 保旧提交，不依赖 gc；而 fetch 后自动 gc
+  // 在超大仓库上耗时不可控，后台 gc 还会与下一次 fetch 撞锁。需要整理时手动执行。
+  "-c",
+  "gc.auto=0",
+  "-c",
+  "maintenance.auto=false",
 ];
 
 /**
@@ -114,11 +136,27 @@ export async function git(args: string[], opts: GitOptions = {}): Promise<GitRes
   });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   if (opts.timeoutMs && opts.timeoutMs > 0) {
     timer = setTimeout(() => {
+      timedOut = true;
       log.warn(`git 命令超时（${opts.timeoutMs}ms），终止进程：git ${args.slice(0, 3).join(" ")} ...`);
+      // Windows 上 git 会派生子进程（git-remote-https/curl），只杀父进程会留下孤儿并
+      // 一直占着管道，导致读取永远不结束。用 taskkill /T 杀整棵进程树。
       try {
-        proc.kill();
+        if (process.platform === "win32") {
+          Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
+            stdout: "ignore",
+            stderr: "ignore",
+          });
+        } else {
+          proc.kill("SIGKILL");
+        }
+      } catch {
+        /* ignore */
+      }
+      try {
+        proc.kill("SIGKILL");
       } catch {
         /* ignore */
       }
@@ -155,7 +193,7 @@ export async function git(args: string[], opts: GitOptions = {}): Promise<GitRes
   await proc.exited;
   if (timer) clearTimeout(timer);
 
-  return { code: proc.exitCode ?? -1, stdout, stderr };
+  return { code: proc.exitCode ?? -1, stdout, stderr, timedOut };
 }
 
 function assertOk(result: GitResult, what: string): void {
@@ -165,7 +203,12 @@ function assertOk(result: GitResult, what: string): void {
   }
 }
 
-/** 空目录可安全移除，非空则抛错，避免误删数据 */
+/**
+ * 准备 clone 目标目录。
+ * - 已有 .git：视为上次中断的半成品，直接复用（渐进式 fetch 会接着拉）
+ * - 空目录：删除后重建
+ * - 非空且无 .git：报错，避免误删用户数据
+ */
 function prepareCloneTarget(dir: string): void {
   if (!existsSync(dir)) return;
   const entries = readdirSync(dir);
@@ -173,10 +216,33 @@ function prepareCloneTarget(dir: string): void {
     rmSync(dir, { recursive: false });
     return;
   }
+  if (existsSync(join(dir, ".git"))) return;
   throw new Error(`目标目录已存在且非空：${dir}（如确认可重建，请先手动移走）`);
 }
 
-export interface CloneOptions extends GitOptions {
+/** 初始化空仓库并绑定 origin（不下载对象） */
+async function initRepo(repoDir: string, cloneUrl: string): Promise<void> {
+  mkdirSync(repoDir, { recursive: true });
+  assertOk(await git(["init", "-q"], { cwd: repoDir }), "git init");
+  assertOk(await git(["remote", "add", "origin", cloneUrl], { cwd: repoDir }), "git remote add origin");
+  await git(["config", "remote.origin.fetch", HEAD_REFSPEC], { cwd: repoDir });
+}
+
+/** 复用已存在的 origin；URL 变化时更新 */
+async function ensureOrigin(repoDir: string, cloneUrl: string): Promise<void> {
+  const cur = await git(["remote", "get-url", "origin"], { cwd: repoDir });
+  if (cur.code === 0) {
+    if (cur.stdout.trim() !== cloneUrl) {
+      log.warn(`远程地址已变化，更新 origin：${cur.stdout.trim()} → ${cloneUrl}`);
+      await git(["remote", "set-url", "origin", cloneUrl], { cwd: repoDir });
+    }
+    return;
+  }
+  await git(["remote", "add", "origin", cloneUrl], { cwd: repoDir });
+  await git(["config", "remote.origin.fetch", HEAD_REFSPEC], { cwd: repoDir });
+}
+
+export interface CloneOptions extends FetchOptions {
   /** 项目目录（code/ 的父级） */
   projectDir: string;
 }
@@ -187,18 +253,350 @@ export async function cloneRepo(
   opts: CloneOptions,
 ): Promise<void> {
   prepareCloneTarget(repoDir);
-  // --no-checkout：先保证对象库与 index 完整，工作区由 checkoutBranch 负责。
-  // 这样遇到 Windows 非法文件名时不会整体失败。
-  const result = await git(
-    ["clone", "--no-checkout", "--progress", "--origin", "origin", cloneUrl, repoDir],
-    { cwd: opts.projectDir, token: opts.token, timeoutMs: opts.timeoutMs, progress: true },
-  );
-  assertOk(result, "git clone");
+  if (existsSync(join(repoDir, ".git"))) {
+    log.info("检测到上次未完成的仓库，复用已下载对象继续（不再重新 clone）");
+    await ensureOrigin(repoDir, cloneUrl);
+  } else {
+    await initRepo(repoDir, cloneUrl);
+  }
+  await fetchProgressive(repoDir, opts);
 }
 
 export interface FetchOptions extends GitOptions {
   /** 额外拉取 PR refs（体积可能很大） */
   withPrs?: boolean;
+  /** 本次运行的时间预算（毫秒），0/undefined 表示不限 */
+  budgetMs?: number;
+  /** 网络失败重试次数，默认 3 */
+  retries?: number;
+  /** partial clone 策略：auto/on 先拉结构再按 blob 大小补内容；off 只做浅克隆加深 */
+  partial?: "auto" | "on" | "off";
+  /** 初次 deepen 的提交步长，默认 200 */
+  deepenStep?: number;
+}
+
+// ---------------- 渐进式拉取：把一次大传输拆成多次可重试的小段 ----------------
+
+/** 每段最多下载的单个 blob 大小；逐档提高，最后补齐全部（git 的 filter 上限约 1g） */
+const FILTER_LIMITS = ["10k", "100k", "1m", "10m", "100m", "1g"];
+const HEAD_REFSPEC = "+refs/heads/*:refs/remotes/origin/*";
+const DEFAULT_STEP = 200;
+const MIN_STEP = 10;
+const MAX_STEP = 2000;
+
+interface SyncState {
+  version: number;
+  phase: "structure" | "content" | "done";
+  /** 下一次 deepen 的步长（提交数） */
+  step: number;
+  /** 内容分档已完成的档位下标 */
+  limitIndex: number;
+  /** 是否使用 partial clone filter */
+  filter: boolean;
+  updatedAt: string;
+}
+
+function statePath(repoDir: string): string {
+  return join(repoDir, ".git", "gb-sync.json");
+}
+
+async function readSyncState(repoDir: string): Promise<SyncState | null> {
+  try {
+    const file = statePath(repoDir);
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<SyncState>;
+    return {
+      version: 1,
+      phase: raw.phase === "content" || raw.phase === "done" ? raw.phase : "structure",
+      step: typeof raw.step === "number" && raw.step > 0 ? raw.step : DEFAULT_STEP,
+      limitIndex: typeof raw.limitIndex === "number" ? raw.limitIndex : 0,
+      filter: raw.filter !== false,
+      updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function writeSyncState(repoDir: string, state: SyncState): Promise<void> {
+  state.updatedAt = new Date().toISOString();
+  try {
+    writeFileSync(statePath(repoDir), JSON.stringify(state, null, 2), "utf8");
+  } catch (err) {
+    log.debug(`写进度状态失败（忽略）：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function isShallowRepo(repoDir: string): Promise<boolean> {
+  const r = await git(["rev-parse", "--is-shallow-repository"], { cwd: repoDir });
+  return r.code === 0 && r.stdout.trim() === "true";
+}
+
+/** 是否配置了 promisor（partial clone） */
+async function hasPromisor(repoDir: string): Promise<boolean> {
+  const r = await git(["config", "--get", "remote.origin.promisor"], { cwd: repoDir });
+  return r.code === 0 && r.stdout.trim() === "true";
+}
+
+async function countCommits(repoDir: string): Promise<number> {
+  const r = await git(["rev-list", "--count", "--all"], { cwd: repoDir });
+  return r.code === 0 ? Number(r.stdout.trim()) || 0 : 0;
+}
+
+async function hasRemoteRefs(repoDir: string): Promise<boolean> {
+  const r = await git(["for-each-ref", "--format=%(refname)", "refs/remotes/origin"], { cwd: repoDir });
+  return r.code === 0 && r.stdout.trim().length > 0;
+}
+
+function filterUnsupported(text: string): boolean {
+  return /filtering not recognized|does not support filter|filter not supported|unable to apply filter/i.test(text);
+}
+
+/** 确定性错误（重试不会成功），直接放弃该段的重试 */
+function permanentError(text: string): boolean {
+  return /invalid filter-spec|unknown option|unrecognized option|not a git repository|does not appear to be a git repository|Authentication failed|Invalid username or password|Permission denied \(publickey\)/i.test(
+    text,
+  );
+}
+
+async function enableFilterConfig(repoDir: string): Promise<void> {
+  await git(["config", "remote.origin.promisor", "true"], { cwd: repoDir });
+  await git(["config", "remote.origin.partialclonefilter", "blob:none"], { cwd: repoDir });
+}
+
+/** 服务器忽略 filter 时清掉 promisor 标记，避免误判为「对象缺失」 */
+async function disableFilterConfig(repoDir: string): Promise<void> {
+  await git(["config", "--unset-all", "remote.origin.promisor"], { cwd: repoDir });
+  await git(["config", "--unset-all", "remote.origin.partialclonefilter"], { cwd: repoDir });
+}
+
+interface ProgressiveContext {
+  token: string | null;
+  /** 绝对截止时间（毫秒），0 表示不限 */
+  deadline: number;
+  retries: number;
+}
+
+/**
+ * 单段 fetch：带重试与时间预算。
+ * - 到预算：抛 BudgetExceededError（已完成段落已落盘）
+ * - 网络失败：指数退避重试；重试用尽后返回最后一次结果
+ */
+async function fetchPhase(
+  repoDir: string,
+  args: string[],
+  ctx: ProgressiveContext,
+  what: string,
+): Promise<GitResult> {
+  let attempt = 0;
+  let delay = 2000;
+  for (;;) {
+    if (ctx.deadline > 0 && Date.now() >= ctx.deadline) {
+      log.info("已到本次时间预算，保存进度后退出（当前段不会被打断）");
+      throw new BudgetExceededError();
+    }
+    // 预算只决定是否「启动新段」；已启动的段让它跑完，否则弱网下永远卡在同一段。
+    // 额外宽限 10 分钟，真正假死由 http.lowSpeedLimit/lowSpeedTime 处理。
+    const timeoutMs = ctx.deadline > 0 ? Math.max(60_000, ctx.deadline - Date.now() + 600_000) : undefined;
+    const r = await git(["fetch", ...args], {
+      cwd: repoDir,
+      token: ctx.token,
+      timeoutMs,
+      progress: true,
+    });
+    if (r.code === 0) return r;
+    if (r.timedOut) throw new BudgetExceededError();
+    const detail = `${r.stderr}\n${r.stdout}`;
+    if (attempt >= ctx.retries || permanentError(detail)) return r;
+    attempt++;
+    const tail = (r.stderr || r.stdout).trim().split(/\r?\n/).slice(-1)[0] ?? "";
+    log.warn(`${what} 失败（exit ${r.code}）${tail ? `：${tail}` : ""}；${Math.round(delay / 1000)}s 后重试 ${attempt}/${ctx.retries}`);
+    await sleep(delay);
+    delay = Math.min(delay * 2, 30_000);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 渐进式拉取（断点续传）。
+ *
+ * 阶段 1（结构）：--depth=1 拿各分支最新快照，再用 --deepen 逐步加深到全历史。
+ *   每段成功后对象落盘；失败只重试该段。partial 模式下结构阶段带 --filter=blob:none，
+ *   单段只有 commit/tree（极小），适合几十 KB/s 的弱网。
+ * 阶段 2（内容）：--refetch --filter=blob:limit=X 逐档补 blob，每档可独立重试。
+ * 状态写入 .git/gb-sync.json，进程重启后从上次阶段继续。
+ */
+export async function fetchProgressive(repoDir: string, opts: FetchOptions): Promise<void> {
+  const retries = opts.retries ?? 3;
+  const budgetMs = opts.budgetMs ?? 0;
+  const ctx: ProgressiveContext = {
+    token: opts.token ?? null,
+    deadline: budgetMs > 0 ? Date.now() + budgetMs : 0,
+    retries,
+  };
+  const mode = opts.partial ?? "auto";
+
+  const hasRefs = await hasRemoteRefs(repoDir);
+  const shallow = await isShallowRepo(repoDir);
+  const promisor = await hasPromisor(repoDir);
+
+  // 没有进度文件时按实际状态推断：已有完整仓库不应重新分档拉一遍
+  const saved = await readSyncState(repoDir);
+  const state: SyncState = saved ?? {
+    version: 1,
+    phase: !hasRefs || shallow ? "structure" : promisor ? "content" : "done",
+    step: opts.deepenStep ?? DEFAULT_STEP,
+    limitIndex: 0,
+    filter: mode !== "off",
+    updatedAt: new Date().toISOString(),
+  };
+  if (opts.deepenStep && state.phase === "structure") state.step = opts.deepenStep;
+
+  // ---- 已完整（或 partial 已补完）：只做一次增量 fetch ----
+  if (hasRefs && !shallow && state.phase === "done") {
+    // promisor 仓库要加 --no-filter：否则新提交只拉结构，blob 又会缺失
+    const args = ["--tags", "--force", "--progress", ...(promisor ? ["--no-filter"] : []), "origin"];
+    const r = await fetchPhase(repoDir, args, ctx, "更新仓库");
+    assertOk(r, "git fetch");
+    return;
+  }
+
+  // ---- 阶段 1：结构（最新快照 + 逐步加深 + tag） ----
+  if (!hasRefs || (state.phase !== "content" && state.phase !== "done")) {
+    if (!hasRefs) {
+      log.info("阶段 1/2：拉取各分支最新快照…");
+      const filterArgs = state.filter ? ["--filter=blob:none"] : [];
+      let r = await fetchPhase(
+        repoDir,
+        ["--depth=1", "--no-tags", ...filterArgs, "origin", HEAD_REFSPEC],
+        ctx,
+        "拉取最新快照",
+      );
+      if (r.code !== 0 && state.filter && filterUnsupported(r.stderr + r.stdout)) {
+        log.warn("服务器不支持 filter，回退为完整对象拉取（单段会更大，但仍可重试）");
+        state.filter = false;
+        await writeSyncState(repoDir, state);
+        await disableFilterConfig(repoDir);
+        r = await fetchPhase(
+          repoDir,
+          ["--depth=1", "--no-tags", "origin", HEAD_REFSPEC],
+          ctx,
+          "拉取最新快照",
+        );
+      }
+      if (r.code === 0 && state.filter && filterUnsupported(r.stderr + r.stdout)) {
+        log.warn("服务器忽略 filter（fetch 仍成功），后续按完整对象拉取");
+        state.filter = false;
+        await writeSyncState(repoDir, state);
+        await disableFilterConfig(repoDir);
+      }
+      assertOk(r, "拉取最新快照");
+      if (state.filter) await enableFilterConfig(repoDir);
+    }
+
+    while (await isShallowRepo(repoDir)) {
+      const step = Math.max(MIN_STEP, Math.min(MAX_STEP, state.step));
+      log.info(`阶段 1/2：加深历史（deepen=${step}）…`);
+      const filterArgs = state.filter ? ["--filter=blob:none"] : [];
+      const r = await fetchPhase(
+        repoDir,
+        [`--deepen=${step}`, "--no-tags", ...filterArgs, "origin", HEAD_REFSPEC],
+        ctx,
+        "加深历史",
+      );
+      if (r.code !== 0) {
+        const next = Math.max(MIN_STEP, Math.floor(step / 2));
+        if (next >= step) {
+          assertOk(r, "git fetch --deepen");
+          break;
+        }
+        log.warn(`deepen=${step} 连续失败，步长降为 ${next} 再试`);
+        state.step = next;
+        await writeSyncState(repoDir, state);
+        continue;
+      }
+      if (state.filter && filterUnsupported(r.stderr + r.stdout)) {
+        log.warn("服务器忽略 filter（加深历史环节），后续按完整对象拉取");
+        state.filter = false;
+        await disableFilterConfig(repoDir);
+      }
+      state.step = Math.min(MAX_STEP, Math.max(MIN_STEP, step * 2));
+      await writeSyncState(repoDir, state);
+      const n = await countCommits(repoDir);
+      if (await isShallowRepo(repoDir)) {
+        log.info(`已拉取 ${n} 个提交，仍为浅仓库；下一段步长 ${state.step}`);
+      } else {
+        log.info(`全历史已拉完（${n} 个提交）`);
+      }
+    }
+
+    log.info("阶段 1/2：拉取 tag…");
+    const tagArgs = state.filter ? ["--tags", "--force", "--filter=blob:none", "origin"] : ["--tags", "--force", "origin"];
+    const tagR = await fetchPhase(repoDir, tagArgs, ctx, "拉取 tag");
+    if (tagR.code === 0 && state.filter && filterUnsupported(tagR.stderr + tagR.stdout)) {
+      log.warn("服务器忽略 filter（拉取 tag 环节），后续按完整对象拉取");
+      state.filter = false;
+      await disableFilterConfig(repoDir);
+    }
+    assertOk(tagR, "git fetch --tags");
+
+    state.phase = state.filter ? "content" : "done";
+    if (!state.filter) state.limitIndex = FILTER_LIMITS.length;
+    await writeSyncState(repoDir, state);
+  }
+
+  // ---- 阶段 2：内容（按 blob 大小分档补齐） ----
+  if (state.filter && state.phase !== "done") {
+    for (let i = state.limitIndex; i < FILTER_LIMITS.length; i++) {
+      const limit = FILTER_LIMITS[i];
+      log.info(`阶段 2/2：补齐内容 blob≤${limit}（第 ${i + 1}/${FILTER_LIMITS.length} 档）…`);
+      const r = await fetchPhase(
+        repoDir,
+        ["--refetch", `--filter=blob:limit=${limit}`, "--tags", "--force", "origin", HEAD_REFSPEC],
+        ctx,
+        `补齐内容 ${limit}`,
+      );
+      if (r.code !== 0 && /unknown option|unrecognized option|--refetch/i.test(r.stderr + r.stdout)) {
+        log.warn("当前 git 不支持 --refetch，跳过内容分档（请升级到 git 2.36+）");
+        state.phase = "done";
+        await writeSyncState(repoDir, state);
+        return;
+      }
+      assertOk(r, `git fetch --refetch --filter=blob:limit=${limit}`);
+      state.limitIndex = i + 1;
+      await writeSyncState(repoDir, state);
+    }
+    state.phase = "done";
+    await writeSyncState(repoDir, state);
+  }
+}
+
+/** 读取仓库的完整性进度（供 meta/UI 展示） */
+export async function repoProgress(repoDir: string): Promise<{
+  shallow: boolean;
+  partial: boolean;
+  commits: number;
+}> {
+  const shallow = await isShallowRepo(repoDir);
+  const phase = await syncPhase(repoDir);
+  // 只有「有 promisor 配置且内容阶段未完成」才算对象可能缺失
+  const partial = (await hasPromisor(repoDir)) && phase !== "done";
+  const commits = await countCommits(repoDir);
+  return { shallow, partial, commits };
+}
+
+/** 读取渐进式拉取所处阶段，用于判断对象是否已完整 */
+export async function syncPhase(repoDir: string): Promise<"structure" | "content" | "done"> {
+  const state = await readSyncState(repoDir);
+  if (state) return state.phase;
+  // 无进度文件（老仓库或被强杀在首次 fetch 前）：按实际状态推断
+  const hasRefs = await hasRemoteRefs(repoDir);
+  const shallow = await isShallowRepo(repoDir);
+  if (!hasRefs || shallow) return "structure";
+  return (await hasPromisor(repoDir)) ? "content" : "done";
 }
 
 /** 记录当前所有 refs 的 sha */
@@ -218,35 +616,183 @@ async function snapshotRefs(repoDir: string): Promise<Map<string, string>> {
   return map;
 }
 
-/** 把发生变化前的旧引用写进 refs/backup/<ts>/，保证旧对象不被回收 */
+/** 本地 ref 对应的远程 ref 名；known=false 表示无法对应（如 origin/HEAD） */
+function remoteNameFor(ref: string): { known: boolean; name: string | null } {
+  const origin = "refs/remotes/origin/";
+  if (ref.startsWith(origin)) {
+    const rest = ref.slice(origin.length);
+    // origin/HEAD 是符号引用，其目标分支会由 origin/<branch> 单独覆盖
+    if (rest === "HEAD") return { known: false, name: null };
+    if (rest.startsWith("pr/")) return { known: true, name: `refs/pull/${rest.slice(3)}/head` };
+    return { known: true, name: `refs/heads/${rest}` };
+  }
+  if (ref.startsWith("refs/heads/")) return { known: true, name: ref };
+  if (ref.startsWith("refs/tags/")) return { known: true, name: ref };
+  return { known: false, name: null };
+}
+
+/**
+ * 读取远程 refs 列表；失败返回 null（不阻断 fetch，调用方回退到 fetch 后对比）。
+ * 提前读取的意义：在 fetch 改本地引用之前，就知道哪些 ref 将被覆盖或删除。
+ */
+async function listRemoteRefs(
+  repoDir: string,
+  token: string | null,
+): Promise<Map<string, string> | null> {
+  const r = await git(["ls-remote", "origin"], { cwd: repoDir, token });
+  if (r.code !== 0) return null;
+  const map = new Map<string, string>();
+  for (const line of r.stdout.split(/\r?\n/)) {
+    if (!line.trim() || line.startsWith("ref:")) continue;
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const sha = line.slice(0, tab).trim();
+    const name = line.slice(tab + 1).trim();
+    if (/^[0-9a-f]{40,64}$/.test(sha) && name) map.set(name, sha);
+  }
+  return map;
+}
+
+/** 把旧引用写进 refs/backup/<ts>/，保证旧对象不被 gc */
+async function pinRef(repoDir: string, stamp: string, ref: string, sha: string): Promise<boolean> {
+  const safe = ref.replace(/^refs\//, "").replace(/[^\w./-]/g, "_");
+  const r = await git(["update-ref", `refs/backup/${stamp}/${safe}`, sha], { cwd: repoDir });
+  return r.code === 0;
+}
+
+/** fetch 后兜底：有变化的旧引用写进 refs/backup/<ts>/（skip 为 fetch 前已 pin 的 ref） */
 async function preserveChangedRefs(
   repoDir: string,
   before: Map<string, string>,
   after: Map<string, string>,
   stamp: string,
+  skip: Set<string>,
 ): Promise<number> {
   let saved = 0;
   for (const [ref, oldSha] of before) {
+    if (skip.has(ref)) continue;
     const newSha = after.get(ref);
     if (newSha === oldSha) continue;
-    const safe = ref.replace(/^refs\//, "").replace(/[^\w./-]/g, "_");
-    const backupRef = `refs/backup/${stamp}/${safe}`;
-    const r = await git(["update-ref", backupRef, oldSha], { cwd: repoDir });
-    if (r.code === 0) saved++;
+    if (await pinRef(repoDir, stamp, ref, oldSha)) saved++;
   }
   return saved;
 }
 
-export async function fetchRepo(repoDir: string, opts: FetchOptions): Promise<void> {
+export interface PrePinResult {
+  /** 实际写入 refs/backup 的旧引用数量 */
+  pinned: number;
+  /** 实际写入 refs/backup 的 ref 名（供 fetch 后去重计数） */
+  pinnedRefs: string[];
+  /** 远程已删除或 sha 变化的引用（forced 待 fetch 后判定） */
+  rewrites: RefRewrite[];
+}
+
+/**
+ * fetch 前提前保护：用 ls-remote 对比远程现状，把「远程已删除或 sha 不同」的本地 ref
+ * 立即写入 refs/backup/<stamp>/。
+ *
+ * 这是对「fetch 成功但进程在 preserveChangedRefs 前被 kill」窗口的修补：
+ * 旧提交在 fetch 之前就已经有 ref 指向，不再依赖 fetch 之后才执行的逻辑。
+ * ls-remote 不可用时返回 null，fetch 后仍由 preserveChangedRefs 兜底。
+ */
+export async function prePinRefs(
+  repoDir: string,
+  stamp: string,
+  token: string | null,
+): Promise<PrePinResult | null> {
+  const remote = await listRemoteRefs(repoDir, token);
+  if (!remote) return null;
+  const before = await snapshotRefs(repoDir);
+  const pinnedRefs: string[] = [];
+  const rewrites: RefRewrite[] = [];
+  for (const [ref, oldSha] of before) {
+    const { known, name } = remoteNameFor(ref);
+    if (!known || !name) continue;
+    const isTag = ref.startsWith("refs/tags/");
+    if (remote.has(name)) {
+      const newSha = remote.get(name)!;
+      if (newSha === oldSha) continue;
+      if (await pinRef(repoDir, stamp, ref, oldSha)) pinnedRefs.push(ref);
+      // 新对象尚未下载，分支是否快进要等 fetch 后用 merge-base 判定；
+      // tag 被移动没有祖先关系可判，直接视为改写。
+      // 本地 refs/heads/* 只保护不告警：它由 checkout 对齐，不代表远程历史变化。
+      if (ref.startsWith("refs/remotes/origin/") || isTag) {
+        rewrites.push({ ref, oldSha, newSha, forced: isTag });
+      }
+    } else {
+      // 远程已不存在：先把本地旧值固定住，再记录为「远程删除」
+      if (await pinRef(repoDir, stamp, ref, oldSha)) pinnedRefs.push(ref);
+      if (ref.startsWith("refs/remotes/origin/") || isTag) {
+        rewrites.push({ ref, oldSha, newSha: null, forced: false });
+      }
+    }
+  }
+  return { pinned: pinnedRefs.length, pinnedRefs, rewrites };
+}
+
+/** fetch 后判定 origin 分支的变化是否非快进（force push / 回退） */
+async function detectRewrites(
+  repoDir: string,
+  before: Map<string, string>,
+  after: Map<string, string>,
+): Promise<RefRewrite[]> {
+  const out: RefRewrite[] = [];
+  for (const [ref, oldSha] of before) {
+    if (!ref.startsWith("refs/remotes/origin/") || ref.endsWith("/HEAD")) continue;
+    const newSha = after.get(ref);
+    if (!newSha || newSha === oldSha) continue;
+    const ancestor = await git(["merge-base", "--is-ancestor", oldSha, newSha], { cwd: repoDir });
+    // 0 = 快进；1 = 非快进；其他（对象缺失等）保守地按非快进处理
+    out.push({ ref, oldSha, newSha, forced: ancestor.code !== 0 });
+  }
+  return out;
+}
+
+/** 合并提前检测与 fetch 后检测的结果，按 ref 去重（forced 取或，newSha 取更具体值） */
+function mergeRewrites(pre: RefRewrite[], post: RefRewrite[]): RefRewrite[] {
+  const map = new Map<string, RefRewrite>();
+  for (const r of [...pre, ...post]) {
+    const prev = map.get(r.ref);
+    if (!prev) {
+      map.set(r.ref, r);
+      continue;
+    }
+    map.set(r.ref, {
+      ref: r.ref,
+      oldSha: prev.oldSha,
+      newSha: r.newSha ?? prev.newSha,
+      forced: prev.forced || r.forced,
+    });
+  }
+  return [...map.values()];
+}
+
+export interface FetchOutcome {
+  /** 写入 refs/backup 的旧引用数量 */
+  preserved: number;
+  /** 检测到的历史回退 / 远程删除 */
+  rewrites: RefRewrite[];
+  /** 是否在 fetch 前完成了提前保护（ls-remote 可用） */
+  prePinned: boolean;
+  /** 结构是否仍为浅克隆（历史未拉完） */
+  shallow: boolean;
+  /** 是否为 partial clone（对象可能尚未补齐） */
+  partial: boolean;
+  /** 当前已有提交数 */
+  commits: number;
+}
+
+export async function fetchRepo(repoDir: string, opts: FetchOptions): Promise<FetchOutcome> {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const before = await snapshotRefs(repoDir);
 
-  // --force 允许 tag 被远程移动时更新引用；不 prune，保留已删除的远程分支
-  const result = await git(
-    ["fetch", "origin", "--tags", "--force", "--progress"],
-    { cwd: repoDir, token: opts.token, timeoutMs: opts.timeoutMs, progress: true },
-  );
-  assertOk(result, "git fetch");
+  // ---- 1) fetch 前提前 pin：消除「fetch 成功但 preserve 前被 kill」的窗口 ----
+  const pre = await prePinRefs(repoDir, stamp, opts.token ?? null);
+  let preserved = pre?.pinned ?? 0;
+  const prePinned = new Set(pre?.pinnedRefs ?? []);
+
+  // 分段渐进式拉取（--force 允许 tag 被远程移动时更新引用；不 prune，保留已删除的远程分支）
+  await fetchProgressive(repoDir, opts);
 
   if (opts.withPrs) {
     const pr = await git(
@@ -258,11 +804,33 @@ export async function fetchRepo(repoDir: string, opts: FetchOptions): Promise<vo
     }
   }
 
+  // ---- 2) fetch 后兜底：ls-remote 不可用，或 fetch 结果与预期不一致时仍能保护 ----
   const after = await snapshotRefs(repoDir);
-  const saved = await preserveChangedRefs(repoDir, before, after, stamp);
-  if (saved > 0) {
-    log.info(`已保留 ${saved} 个被覆盖/移动的旧引用到 refs/backup/${stamp}/`);
+  preserved += await preserveChangedRefs(repoDir, before, after, stamp, prePinned);
+
+  // ---- 3) 判定非快进覆盖（merge-base 需要新对象已下载，所以放在 fetch 之后） ----
+  const rewrites = mergeRewrites(pre?.rewrites ?? [], await detectRewrites(repoDir, before, after))
+    // 只保留真正的改写（回退/移动）或远程删除；快进变化不算告警
+    .filter((r) => r.forced || r.newSha === null)
+    // 只关心远程分支与 tag；本地 refs/heads 由 checkout 对齐，不算远程历史改写
+    .filter((r) => (r.ref.startsWith("refs/remotes/origin/") || r.ref.startsWith("refs/tags/")) && !r.ref.endsWith("/HEAD"));
+  if (preserved > 0) {
+    log.info(`已保留 ${preserved} 个被覆盖/移动的旧引用到 refs/backup/${stamp}/`);
   }
+  const forced = rewrites.filter((r) => r.forced);
+  if (forced.length > 0) {
+    log.warn(
+      `检测到历史被回退（force push）：${forced.slice(0, 5).map((r) => r.ref).join(", ")}` +
+        (forced.length > 5 ? ` 等 ${forced.length} 个引用` : ""),
+    );
+  }
+  const deleted = rewrites.filter((r) => !r.forced && r.newSha === null);
+  if (deleted.length > 0) {
+    log.info(`远程已删除 ${deleted.length} 个引用，本地旧值已保留`);
+  }
+
+  const progress = await repoProgress(repoDir);
+  return { preserved, rewrites, prePinned: pre !== null, ...progress };
 }
 
 export interface CheckoutResult {
@@ -418,6 +986,22 @@ export async function syncSubmodules(repoDir: string, token: string | null): Pro
 
   await git(["submodule", "sync", "--recursive"], { cwd: repoDir, token });
 
+  // submodule update 会 fetch 并强制移动子模块的 origin/*，这些引用不经过 fetchRepo。
+  // 若不提前 pin，子模块远程被删/回退时旧提交会失去引用（只能靠 reflog 兜底）。
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  let pinnedSubs = 0;
+  for (const rel of paths) {
+    const subDir = join(repoDir, rel);
+    if (!existsSync(join(subDir, ".git"))) continue;
+    try {
+      const pre = await prePinRefs(subDir, stamp, token);
+      if (pre) pinnedSubs += pre.pinned;
+    } catch (err) {
+      log.debug(`子模块 ${rel} 提前保护失败（忽略）：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (pinnedSubs > 0) log.info(`子模块已提前保留 ${pinnedSubs} 个旧引用到各自 refs/backup/`);
+
   const update = await git(
     ["submodule", "update", "--init", "--recursive", "--progress"],
     { cwd: repoDir, token, progress: true },
@@ -520,6 +1104,12 @@ export interface RepoInfo {
   branches: number;
   tags: number;
   sizePackKb: number;
+  /** 历史是否只拉了浅层（未完成全历史） */
+  shallow: boolean;
+  /** 是否为 partial clone（部分对象可能未下载） */
+  partial: boolean;
+  /** 当前已有提交数 */
+  commits: number;
 }
 
 export async function inspectRepo(repoDir: string): Promise<RepoInfo> {
@@ -530,6 +1120,9 @@ export async function inspectRepo(repoDir: string): Promise<RepoInfo> {
     branches: 0,
     tags: 0,
     sizePackKb: 0,
+    shallow: false,
+    partial: false,
+    commits: 0,
   };
 
   const head = await git(["rev-parse", "HEAD"], { cwd: repoDir });
@@ -561,6 +1154,11 @@ export async function inspectRepo(repoDir: string): Promise<RepoInfo> {
     if (m) info.sizePackKb = Number(m[1]);
   }
 
+  const progress = await repoProgress(repoDir);
+  info.shallow = progress.shallow;
+  info.partial = progress.partial;
+  info.commits = progress.commits;
+
   return info;
 }
 
@@ -574,6 +1172,9 @@ export function toCodeRecord(info: RepoInfo, lfs: LfsResult, status: StageStatus
     branches: info.branches,
     tags: info.tags,
     sizePackKb: info.sizePackKb,
+    shallow: info.shallow,
+    partial: info.partial,
+    commits: info.commits,
     lfs,
     lastSyncAt: new Date().toISOString(),
   };
