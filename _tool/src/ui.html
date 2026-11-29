@@ -310,6 +310,12 @@ function rowHtml(p) {
   if (p.flags.archived) tags.push('<span class="tag gone">归档</span>');
   if (p.flags.private) tags.push('<span class="tag gone">私有</span>');
   if (p.submodules.failed > 0) tags.push('<span class="tag">子模块失败 ' + p.submodules.failed + "</span>");
+  if (p.code.rewrite && p.code.rewrite.forced > 0) {
+    const rw = p.code.rewrite;
+    const tip = "检测到历史被回退（" + fmtTime(rw.at) + "）\n" + rw.refs.join("\n")
+      + "\n\n旧提交仍保留在 .git 中，可到项目 code 目录执行：\ngit log refs/backup/";
+    tags.push('<span class="tag gone" title="' + esc(tip) + '">历史回退</span>');
+  }
 
   const codeText = p.pending ? "-" : (p.code.head ? p.code.head.slice(0, 8) : (p.code.status === "ok" ? "-" : p.code.status));
   const errText = p.errors.length

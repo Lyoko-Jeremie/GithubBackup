@@ -41,7 +41,14 @@ interface ProjectRow {
   kind: SourceKind;
   host: string;
   pending: boolean;
-  code: { status: StageStatus | "error"; head: string | null; branches: number; tags: number };
+  code: {
+    status: StageStatus | "error";
+    head: string | null;
+    branches: number;
+    tags: number;
+    /** 历史回退/清空告警（最近一次） */
+    rewrite: { at: string; forced: number; deleted: number; refs: string[] } | null;
+  };
   wiki: { status: StageStatus };
   release: { status: StageStatus | "error"; count: number };
   submodules: { status: StageStatus; count: number; failed: number };
@@ -54,7 +61,7 @@ interface ProjectRow {
 
 function emptyStages(): Pick<ProjectRow, "code" | "wiki" | "release" | "submodules" | "lfs" | "flags"> {
   return {
-    code: { status: "none", head: null, branches: 0, tags: 0 },
+    code: { status: "none", head: null, branches: 0, tags: 0, rewrite: null },
     wiki: { status: "none" },
     release: { status: "none", count: 0 },
     submodules: { status: "none", count: 0, failed: 0 },
@@ -87,6 +94,14 @@ function rowFromMeta(dir: string, meta: ProjectMeta): ProjectRow {
       head: meta.code.head ?? null,
       branches: meta.code.branches ?? 0,
       tags: meta.code.tags ?? 0,
+      rewrite: meta.code.rewrite
+        ? {
+            at: meta.code.rewrite.at,
+            forced: meta.code.rewrite.refs.filter((r) => r.forced).length,
+            deleted: meta.code.rewrite.refs.filter((r) => !r.forced).length,
+            refs: meta.code.rewrite.refs.slice(0, 8).map((r) => r.ref),
+          }
+        : null,
     },
     wiki: { status: meta.wiki.status },
     release: { status: meta.release.status, count: meta.release.count },
