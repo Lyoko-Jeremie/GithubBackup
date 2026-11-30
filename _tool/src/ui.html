@@ -184,6 +184,7 @@
     <label><input type="checkbox" id="optRelease" checked>release</label>
     <label><input type="checkbox" id="optLfs" checked>LFS</label>
     <label><input type="checkbox" id="optDeep">深度校验</label>
+    <label title="目录已存在但没有 meta.json 时强制接管；目录里若放着别的数据会一并接管，慎用"><input type="checkbox" id="optForce">强制接管</label>
     <label title="同时同步/校验的项目数（1~8）">并发 <input type="number" id="optConcurrency" min="1" max="8" step="1" value="2"></label>
   </div>
   <div class="spacer"></div>
@@ -453,6 +454,7 @@ function currentOptions() {
     lfs: $("optLfs").checked,
     hash: true,
     deep: $("optDeep").checked,
+    force: $("optForce").checked,
     concurrency: Number.isInteger(conc) && conc >= 1 && conc <= 8 ? conc : 2,
   };
 }
@@ -540,6 +542,7 @@ async function run(cmd, only) {
   q.set("lfs", opts.lfs ? "1" : "0");
   q.set("hash", "1");
   q.set("deep", opts.deep ? "1" : "0");
+  q.set("force", opts.force ? "1" : "0");
   q.set("concurrency", String(opts.concurrency));
 
   setRunning(true, cmd === "sync" ? "同步中…" : cmd === "new" ? "同步新项目…" : "校验中…");

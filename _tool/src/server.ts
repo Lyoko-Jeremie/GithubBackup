@@ -205,6 +205,8 @@ interface RunOptions {
   lfs: boolean;
   hash: boolean;
   deep: boolean;
+  /** 目录已存在但没有 meta.json 时强制接管 */
+  force: boolean;
   /** 项目级并发（1~8） */
   concurrency: number;
 }
@@ -355,6 +357,8 @@ function buildArgs(cmd: string, only: string[], opts: RunOptions): string[] {
   if (cmd === "verify") {
     if (!opts.hash) args.push("--no-hash");
     if (opts.deep) args.push("--deep");
+  } else if (opts.force) {
+    args.push("--force");
   }
   // 界面的「并发」只对项目级生效；资产并发沿用 CLI 默认值
   args.push("--concurrency", String(opts.concurrency));
@@ -543,6 +547,7 @@ function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOption
     lfs: flag("lfs", true),
     hash: flag("hash", true),
     deep: flag("deep", false),
+    force: flag("force", false),
     concurrency,
   };
   return { cmd, only, opts };
