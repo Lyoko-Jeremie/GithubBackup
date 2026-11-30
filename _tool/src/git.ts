@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { log, StreamWriter } from "./log.ts";
+import { parseTransferSpeed, recordTransferSpeed } from "./netspeed.ts";
 import { isWindowsSafePath } from "./paths.ts";
 import type { CodeRecord, RefRewrite, StageStatus, SubmoduleRecord } from "./types.ts";
 
@@ -273,6 +274,14 @@ export interface FetchOptions extends GitOptions {
   partial?: "auto" | "on" | "off";
   /** 初次 deepen 的提交步长，默认 200 */
   deepenStep?: number;
+  /** blob:limit 分档序列，默认 FILTER_LIMITS；由调用方按预期网络速率选择 */
+  filterLimits?: string[];
+  /** 测速历史文件；与 host 同时提供时记录每段实际传输速度 */
+  speedHistoryFile?: string;
+  /** 仓库主机名，测速样本按它归档 */
+  host?: string;
+  /** 是否记录传输速度（本地 file:// 应设为 false） */
+  recordSpeed?: boolean;
 }
 
 // ---------------- 渐进式拉取：把一次大传输拆成多次可重试的小段 ----------------
@@ -291,6 +300,8 @@ interface SyncState {
   step: number;
   /** 内容分档已完成的档位下标 */
   limitIndex: number;
+  /** 本次内容阶段使用的档位序列；续跑时沿用，避免配置变化导致下标错位 */
+  limits: string[];
   /** 是否使用 partial clone filter */
   filter: boolean;
   updatedAt: string;
@@ -305,11 +316,15 @@ async function readSyncState(repoDir: string): Promise<SyncState | null> {
     const file = statePath(repoDir);
     if (!existsSync(file)) return null;
     const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<SyncState>;
+    const limits = Array.isArray(raw.limits)
+      ? raw.limits.filter((v): v is string => typeof v === "string" && v.length > 0)
+      : [];
     return {
       version: 1,
       phase: raw.phase === "content" || raw.phase === "done" ? raw.phase : "structure",
       step: typeof raw.step === "number" && raw.step > 0 ? raw.step : DEFAULT_STEP,
       limitIndex: typeof raw.limitIndex === "number" ? raw.limitIndex : 0,
+      limits,
       filter: raw.filter !== false,
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
     };
@@ -439,27 +454,48 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
   };
   const mode = opts.partial ?? "auto";
 
+  // 每段成功后从 git 进度里取实际速率，记到按域名归档的历史里，供下次选分档
+  const speedFile = opts.speedHistoryFile;
+  const speedHost = opts.host;
+  const recordSpeed = opts.recordSpeed !== false && Boolean(speedFile) && Boolean(speedHost);
+  const fetchAndNote = async (args: string[], what: string): Promise<GitResult> => {
+    const r = await fetchPhase(repoDir, args, ctx, what);
+    if (recordSpeed && r.code === 0) {
+      const sample = parseTransferSpeed(`${r.stderr}\n${r.stdout}`);
+      if (sample) await recordTransferSpeed(speedFile!, speedHost!, sample.bps, sample.bytes);
+    }
+    return r;
+  };
+
   const hasRefs = await hasRemoteRefs(repoDir);
   const shallow = await isShallowRepo(repoDir);
   const promisor = await hasPromisor(repoDir);
 
   // 没有进度文件时按实际状态推断：已有完整仓库不应重新分档拉一遍
   const saved = await readSyncState(repoDir);
+  const planLimits = opts.filterLimits && opts.filterLimits.length > 0 ? opts.filterLimits : FILTER_LIMITS;
+  // 内容阶段一旦开始就沿用当时的档位序列：配置改了也不会让 limitIndex 错位。
+  // 老版本状态文件没有 limits，按原 6 档语义继续。
+  const limits =
+    saved?.phase === "content" ? (saved.limits.length > 0 ? saved.limits : FILTER_LIMITS) : planLimits;
   const state: SyncState = saved ?? {
     version: 1,
     phase: !hasRefs || shallow ? "structure" : promisor ? "content" : "done",
     step: opts.deepenStep ?? DEFAULT_STEP,
     limitIndex: 0,
+    limits,
     filter: mode !== "off",
     updatedAt: new Date().toISOString(),
   };
+  // 结构阶段可以按最新配置更新档位；内容阶段保持原序列
+  if (state.phase !== "content" || state.limits.length === 0) state.limits = limits;
   if (opts.deepenStep && state.phase === "structure") state.step = opts.deepenStep;
 
   // ---- 已完整（或 partial 已补完）：只做一次增量 fetch ----
   if (hasRefs && !shallow && state.phase === "done") {
     // promisor 仓库要加 --no-filter：否则新提交只拉结构，blob 又会缺失
     const args = ["--tags", "--force", "--progress", ...(promisor ? ["--no-filter"] : []), "origin"];
-    const r = await fetchPhase(repoDir, args, ctx, "更新仓库");
+    const r = await fetchAndNote(args, "更新仓库");
     assertOk(r, "git fetch");
     return;
   }
@@ -469,10 +505,8 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
     if (!hasRefs) {
       log.info("阶段 1/2：拉取各分支最新快照…");
       const filterArgs = state.filter ? ["--filter=blob:none"] : [];
-      let r = await fetchPhase(
-        repoDir,
+      let r = await fetchAndNote(
         ["--depth=1", "--no-tags", ...filterArgs, "origin", HEAD_REFSPEC],
-        ctx,
         "拉取最新快照",
       );
       if (r.code !== 0 && state.filter && filterUnsupported(r.stderr + r.stdout)) {
@@ -480,12 +514,7 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
         state.filter = false;
         await writeSyncState(repoDir, state);
         await disableFilterConfig(repoDir);
-        r = await fetchPhase(
-          repoDir,
-          ["--depth=1", "--no-tags", "origin", HEAD_REFSPEC],
-          ctx,
-          "拉取最新快照",
-        );
+        r = await fetchAndNote(["--depth=1", "--no-tags", "origin", HEAD_REFSPEC], "拉取最新快照");
       }
       if (r.code === 0 && state.filter && filterUnsupported(r.stderr + r.stdout)) {
         log.warn("服务器忽略 filter（fetch 仍成功），后续按完整对象拉取");
@@ -501,10 +530,8 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
       const step = Math.max(MIN_STEP, Math.min(MAX_STEP, state.step));
       log.info(`阶段 1/2：加深历史（deepen=${step}）…`);
       const filterArgs = state.filter ? ["--filter=blob:none"] : [];
-      const r = await fetchPhase(
-        repoDir,
+      const r = await fetchAndNote(
         [`--deepen=${step}`, "--no-tags", ...filterArgs, "origin", HEAD_REFSPEC],
-        ctx,
         "加深历史",
       );
       if (r.code !== 0) {
@@ -535,7 +562,7 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
 
     log.info("阶段 1/2：拉取 tag…");
     const tagArgs = state.filter ? ["--tags", "--force", "--filter=blob:none", "origin"] : ["--tags", "--force", "origin"];
-    const tagR = await fetchPhase(repoDir, tagArgs, ctx, "拉取 tag");
+    const tagR = await fetchAndNote(tagArgs, "拉取 tag");
     if (tagR.code === 0 && state.filter && filterUnsupported(tagR.stderr + tagR.stdout)) {
       log.warn("服务器忽略 filter（拉取 tag 环节），后续按完整对象拉取");
       state.filter = false;
@@ -544,19 +571,17 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
     assertOk(tagR, "git fetch --tags");
 
     state.phase = state.filter ? "content" : "done";
-    if (!state.filter) state.limitIndex = FILTER_LIMITS.length;
+    if (!state.filter) state.limitIndex = state.limits.length;
     await writeSyncState(repoDir, state);
   }
 
   // ---- 阶段 2：内容（按 blob 大小分档补齐） ----
   if (state.filter && state.phase !== "done") {
-    for (let i = state.limitIndex; i < FILTER_LIMITS.length; i++) {
-      const limit = FILTER_LIMITS[i];
-      log.info(`阶段 2/2：补齐内容 blob≤${limit}（第 ${i + 1}/${FILTER_LIMITS.length} 档）…`);
-      const r = await fetchPhase(
-        repoDir,
+    for (let i = state.limitIndex; i < state.limits.length; i++) {
+      const limit = state.limits[i];
+      log.info(`阶段 2/2：补齐内容 blob≤${limit}（第 ${i + 1}/${state.limits.length} 档）…`);
+      const r = await fetchAndNote(
         ["--refetch", `--filter=blob:limit=${limit}`, "--tags", "--force", "origin", HEAD_REFSPEC],
-        ctx,
         `补齐内容 ${limit}`,
       );
       if (r.code !== 0 && /unknown option|unrecognized option|--refetch/i.test(r.stderr + r.stdout)) {

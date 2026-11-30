@@ -26,6 +26,7 @@ import {
 } from "./git.ts";
 import { GitHub, NotFoundError, parseDigest, sha256File, type GhRepo } from "./github.ts";
 import { initLog, log, withLabel } from "./log.ts";
+import { chooseRate, formatRate, planForRate } from "./netspeed.ts";
 import {
   applyRepoInfo,
   defaultMeta,
@@ -41,6 +42,14 @@ import { syncReleases } from "./release.ts";
 import { parseSource, sourceFolderName, sourceKey, sourceLabel } from "./source.ts";
 import type { ProjectMeta, SyncError, Target } from "./types.ts";
 import { syncWiki } from "./wiki.ts";
+
+/** 本地路径 / file:// 的传输速度不代表网络状况，不写入历史 */
+function isNetworkUrl(url: string): boolean {
+  if (url.startsWith("file:")) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(url)) return false;
+  if (url.startsWith("/") || url.startsWith("./") || url.startsWith("../")) return false;
+  return true;
+}
 
 interface SyncResult {
   label: string;
@@ -220,6 +229,15 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
   if (apiError && !notFound) errors.push({ at: now(), stage: "api", message: apiError.message });
   // GitHub token 只用于 GitHub：避免把它发给第三方 git 主机
   const gitToken = target.kind === "github" ? cfg.token : null;
+  // 按目标主机选速：显式参数 > 历史实测中位数 > 配置 > 默认
+  const choice = chooseRate({
+    override: cfg.netSpeed,
+    history: cfg.speedHistory,
+    speeds: cfg.netSpeeds,
+    host: target.host,
+  });
+  const plan = planForRate(choice.rate);
+  const deepenStep = cfg.deepenStep ?? plan.deepenStep;
 
   // ---------- code ----------
   const codeDir = join(projectDir, "code");
@@ -230,12 +248,19 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
       const cloneUrl = meta.url.git || target.gitUrl;
       let fetchOutcome: FetchOutcome | null = null;
       const budgetMs = cfg.timeBudgetSec > 0 ? cfg.timeBudgetSec * 1000 : 0;
+      log.info(
+        `网络假设：${target.host} ≈ ${formatRate(choice.rate)}/s（来源 ${choice.source}${choice.samples > 0 ? `，历史 ${choice.samples} 次` : ""}；${plan.tier}，${plan.filterLimits.length} 档，deepen ${deepenStep}）`,
+      );
       const netOpts = {
         token: gitToken,
         budgetMs,
         partial: cfg.partial,
-        deepenStep: cfg.deepenStep,
+        deepenStep,
+        filterLimits: plan.filterLimits,
         retries: cfg.retries,
+        speedHistoryFile: cfg.speedHistoryFile,
+        host: target.host,
+        recordSpeed: isNetworkUrl(cloneUrl),
       };
 
       if (!hasGit) {
@@ -363,7 +388,20 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
   if (cfg.includeWiki && target.kind === "github") {
     const wikiUrl = meta.url.wiki ?? `${meta.url.git.replace(/\.git$/, "")}.wiki.git`;
     meta.url.wiki = wikiUrl;
-    meta.wiki = await syncWiki({ projectDir, wikiUrl, token: cfg.token, dryRun: cfg.dryRun });
+    meta.wiki = await syncWiki({
+      projectDir,
+      wikiUrl,
+      token: cfg.token,
+      dryRun: cfg.dryRun,
+      budgetMs: cfg.timeBudgetSec > 0 ? cfg.timeBudgetSec * 1000 : 0,
+      partial: cfg.partial,
+      deepenStep,
+      filterLimits: plan.filterLimits,
+      retries: cfg.retries,
+      speedHistoryFile: cfg.speedHistoryFile,
+      host: target.host,
+      recordSpeed: true,
+    });
     if (meta.wiki.status === "error") {
       errors.push({ at: now(), stage: "wiki", message: meta.wiki.error ?? "wiki 同步失败" });
     } else if (meta.wiki.status === "partial") {

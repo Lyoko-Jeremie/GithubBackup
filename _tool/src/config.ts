@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { registerSecret } from "./log.ts";
+import { loadNetSpeeds, loadSpeedHistory, parseRate, type NetSpeeds, type SpeedHistory } from "./netspeed.ts";
 
 export type Command = "sync" | "list" | "verify" | "new";
 
@@ -24,8 +25,18 @@ export interface Config {
   timeBudgetSec: number;
   /** partial clone 策略：auto=先结构后内容；on=强制；off=只做浅克隆加深 */
   partial: "auto" | "on" | "off";
-  /** 每段 deepen 的初始提交步长 */
-  deepenStep: number;
+  /** 每段 deepen 的初始提交步长；null=按预期网络速率自动选择 */
+  deepenStep: number | null;
+  /** 覆盖所有主机的预期速率（字节/秒）；null=按 net-speeds.json 或默认值 */
+  netSpeed: number | null;
+  /** 速率配置文件路径 */
+  netConfigFile: string;
+  /** 已加载的速率表 */
+  netSpeeds: NetSpeeds;
+  /** 历史测速文件路径 */
+  speedHistoryFile: string;
+  /** 已加载的历史测速数据 */
+  speedHistory: SpeedHistory;
   /** verify 时是否做 sha256 全量校验（默认开启，--no-hash 关闭） */
   hashAssets: boolean;
   /** verify 时做全量 git fsck（默认只做连通性检查） */
@@ -129,7 +140,12 @@ export function parseArgs(argv: string[]): Config {
     withPrs: false,
     timeBudgetSec: 0,
     partial: "auto",
-    deepenStep: 200,
+    deepenStep: null,
+    netSpeed: null,
+    netConfigFile: "",
+    netSpeeds: { defaultRate: 2 * 1024 * 1024, hosts: [] },
+    speedHistoryFile: "",
+    speedHistory: { version: 1, hosts: {} },
     hashAssets: true,
     deep: false,
     fsck: true,
@@ -145,6 +161,7 @@ export function parseArgs(argv: string[]): Config {
   let explicitToken: string | null = null;
   let explicitRoot: string | null = null;
   let explicitRepos: string | null = null;
+  let explicitNetConfig: string | null = null;
   let commandSet = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -208,7 +225,22 @@ export function parseArgs(argv: string[]): Config {
         }
         break;
       case "--deepen-step":
-        cfg.deepenStep = intFlag(next(), 200, 10, 2000);
+        {
+          const v = intFlag(next(), -1, 10, 2000);
+          if (v < 0) throw new Error(`--deepen-step 需要 10~2000 的整数`);
+          cfg.deepenStep = v;
+        }
+        break;
+      case "--net-speed":
+        {
+          const v = next();
+          const rate = parseRate(v);
+          if (!rate) throw new Error(`--net-speed 无法解析：${v}（示例：200KB、1.5MB）`);
+          cfg.netSpeed = rate;
+        }
+        break;
+      case "--net-config":
+        explicitNetConfig = next();
         break;
       case "--hash":
         cfg.hashAssets = true;
@@ -264,6 +296,12 @@ export function parseArgs(argv: string[]): Config {
   if (explicitRepos) {
     cfg.reposFile = resolve(cfg.rootDir, explicitRepos);
   }
+  cfg.netConfigFile = explicitNetConfig
+    ? resolve(cfg.rootDir, explicitNetConfig)
+    : join(cfg.rootDir, "net-speeds.json");
+  cfg.netSpeeds = loadNetSpeeds(cfg.netConfigFile);
+  cfg.speedHistoryFile = join(cfg.rootDir, "net-speed-history.json");
+  cfg.speedHistory = loadSpeedHistory(cfg.speedHistoryFile);
   cfg.token = resolveToken(explicitToken, cfg.rootDir);
   cfg.logDir = join(cfg.toolDir, "logs");
   return cfg;
@@ -305,7 +343,9 @@ export function printHelp(): void {
                             保存进度并退出，下次从断点继续；已启动的段会跑完
   --partial <mode>          partial clone 策略：auto（默认，先拉结构再按大小补内容）、
                             on（强制）、off（只做浅克隆逐步加深）
-  --deepen-step <n>         浅克隆每次加深的提交数，默认 200（10~2000，成功自动翻倍）
+  --deepen-step <n>         浅克隆每次加深的提交数（10~2000），默认按预期网络速率自动选择
+  --net-speed <rate>        覆盖本次运行的预期网络速率，如 200KB、1.5MB/s
+  --net-config <file>       速率配置文件，默认 <根>/net-speeds.json
   --hash                    兼容旧用法（现默认记录 sha256，用 --no-hash 关闭）
   --no-hash                 verify 时跳过 sha256 校验，只查存在性与大小
   --deep                    verify 时做全量 git fsck，并检查 LFS、submodule、工作区缺失文件
@@ -317,6 +357,15 @@ export function printHelp(): void {
   --dry-run                 只打印计划，不做修改
   --force                   目录已存在但无 meta.json 时强制接管
   -h, --help                显示帮助
+
+网络速率配置（默认 <根>/net-speeds.json）：
+  {
+    "default": "2MB",
+    "hosts": { "github.com": "200KB", "*.example.com": "50KB" }
+  }
+  速率单位支持 B/KB/MB/GB（1024 进制），可带 /s；hosts 里可用 *. 通配后缀。
+  速率越低，blob 分档越密、每次 deepen 的提交数越小，单段传得更短更稳；
+  速率越高，档位越粗，减少反复协商的往返开销。
 
 示例：
   bun run _tool/src/index.ts sync

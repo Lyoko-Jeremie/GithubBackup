@@ -11,5 +11,6 @@ GH_TOKEN
 # 运行时产物
 _tool/logs/
 _tool/node_modules/
+net-speed-history.json
 *.part
 *.tmp

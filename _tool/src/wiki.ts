@@ -15,6 +15,15 @@ export interface WikiSyncOptions {
   wikiUrl: string;
   token: string | null;
   dryRun: boolean;
+  /** 渐进式拉取参数（与 code 共用）：弱网下 wiki 也分段 */
+  budgetMs?: number;
+  partial?: "auto" | "on" | "off";
+  deepenStep?: number;
+  filterLimits?: string[];
+  retries?: number;
+  speedHistoryFile?: string;
+  host?: string;
+  recordSpeed?: boolean;
 }
 
 /** 用 ls-remote 探测 wiki 是否存在 */
@@ -81,6 +90,14 @@ export async function syncWiki(opts: WikiSyncOptions): Promise<WikiRecord> {
       await cloneRepo(wikiDir, opts.wikiUrl, {
         projectDir: opts.projectDir,
         token: opts.token,
+        budgetMs: opts.budgetMs,
+        partial: opts.partial,
+        deepenStep: opts.deepenStep,
+        filterLimits: opts.filterLimits,
+        retries: opts.retries,
+        speedHistoryFile: opts.speedHistoryFile,
+        host: opts.host,
+        recordSpeed: opts.recordSpeed,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -89,7 +106,17 @@ export async function syncWiki(opts: WikiSyncOptions): Promise<WikiRecord> {
     }
   } else {
     try {
-      await fetchRepo(wikiDir, { token: opts.token });
+      await fetchRepo(wikiDir, {
+        token: opts.token,
+        budgetMs: opts.budgetMs,
+        partial: opts.partial,
+        deepenStep: opts.deepenStep,
+        filterLimits: opts.filterLimits,
+        retries: opts.retries,
+        speedHistoryFile: opts.speedHistoryFile,
+        host: opts.host,
+        recordSpeed: opts.recordSpeed,
+      });
     } catch (err) {
       return {
         status: "error",

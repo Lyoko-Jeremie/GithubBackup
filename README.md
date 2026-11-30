@@ -94,7 +94,7 @@ Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`
 | **release** | 仅 GitHub：API 列全部 release，按 tag 建目录，流式下载资产；下载完成先校验大小与 sha256，通过才落盘，`.part` 断点续传；远程 digest 与本地记录不一致时重下；每个资产记录 sha256 基准 |
 | **源码归档** | 仅 GitHub：每个 release 同时下载网页上的 `Source code (zip)` / `(tar.gz)`（API 的 zipball/tarball），存为 `source-code.zip` / `source-code.tar.gz`，同样校验并记录大小与 sha256 |
 | **非 GitHub 来源** | 只备份 git 仓库代码（全历史/全分支/tag/submodule/LFS），不调用任何平台 API，也不备份 wiki/release；GitHub token 不会发送给第三方主机 |
-| **弱网 / 超大仓库** | clone/fetch 拆成多段渐进式拉取：先拉各分支最新快照（`--depth=1` + `--filter=blob:none`），再逐段 `--deepen` 加深历史，最后按 blob 大小分档补齐内容。每段成功即落盘，断开或到时间预算只重试当前段；下次运行从 `.git/gb-sync.json` 记录的位置继续，不用从头 clone |
+| **弱网 / 超大仓库** | clone/fetch 拆成多段渐进式拉取：先拉各分支最新快照（`--depth=1` + `--filter=blob:none`），再逐段 `--deepen` 加深历史，最后按 blob 大小分档补齐内容。每段成功即落盘，断开或到时间预算只重试当前段；下次运行从 `.git/gb-sync.json` 记录的位置继续，不用从头 clone。分档密度按该域名的历史实测速度自动调整，也可用 `net-speeds.json` 预设 |
 
 ### 删库 / force push 之后怎么恢复
 
@@ -185,7 +185,9 @@ bun run src/index.ts sync --help
 --time-budget <秒>       单次同步的时间预算，默认 0（不限）；到点保存进度退出，下次继续
                          （只控制“是否启动新段”，已启动的段会跑完）
 --partial <mode>         partial clone 策略：auto（默认）/ on / off
---deepen-step <n>        浅克隆每次加深的提交数，默认 200（10~2000，成功自动翻倍）
+--deepen-step <n>        浅克隆每次加深的提交数（10~2000），默认按网络速率自动选择
+--net-speed <rate>       临时覆盖预期速率，如 200KB、1.5MB/s（优先于历史与配置）
+--net-config <file>      速率配置文件，默认 <根>/net-speeds.json
 --no-hash                同步时跳过 sha256 记录（默认记录并校验）
 --deep                   verify 时做深度校验（fsck --full、工作区/submodule/LFS）
 --no-fsck                verify 时跳过 git 对象库检查
@@ -205,4 +207,5 @@ bun run src/index.ts sync --help
 - **不备份的范围**：issues、PR 讨论、Actions artifacts、GitHub Packages。非 GitHub 来源目前只备份 git 代码（含 submodule/LFS），wiki/release 暂不支持；这些需要各平台 API 且体积/成本高，如有需要可另做。
 - **磁盘**：完整历史 + 全部 release 资产可能很大，建议先 `--dry-run` 或先用 `list` 估算。`list` 里的「代码」按 git pack 大小统计（不含工作区检出文件），实际占用会更大。
 - **弱网断点续跑**：首次 clone 不再是一次性大传输。若网络只有几十 KB/s，可加 `--time-budget 3600`（每次跑 1 小时后主动退出），之后反复运行同一条命令即可接着拉；进度写在 `code/.git/gb-sync.json`，中途被强杀也不丢已下载对象。预算只决定“是否启动新段”，当前段会跑完再退——否则弱网下可能永远卡在同一段。未完成的项目 `meta.code.status` 记为 `partial`，并带 `shallow`/`partial`/`commits` 字段；此时不会 checkout 工作区，避免触发逐个文件按需下载。服务器不支持 filter 时自动回退为完整对象拉取，只是单段更大。
+- **按域名自适应分档**：不知道网络有多快也没关系，工具会用实测数据。每次 fetch 成功后从 git 进度里取出实际传输速度，按域名记录到 `<根>/net-speed-history.json`（每个域名保留最近 20 条）；下次同步取最近 10 条的中位数，决定 blob 分档密度和 deepen 步长。优先级：`--net-speed` > 历史中位数 > `net-speeds.json` 中该域名的值 > `default`。`net-speeds.json` 只作为冷启动/回退值，可手工填；历史文件是运行时产物，删掉会重新积累。本地 `file://` 或本地路径的传输速度不计入，避免污染样本。
 - **自动 gc 已禁用**：所有 git 调用都带 `gc.auto=0` / `maintenance.auto=false`，避免超大仓库在 fetch 后自动 gc 耗时不可控、或后台 gc 与下一次同步撞锁。旧提交由 `refs/backup/` 保护，不依赖 gc；需要整理磁盘时，在确认引用完整后手动执行 `git gc` 即可。
