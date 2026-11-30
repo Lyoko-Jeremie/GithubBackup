@@ -7,7 +7,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:
 import { join } from "node:path";
 import type { GhRepo } from "./github.ts";
 import { hostFromGitUrl, parseSource } from "./source.ts";
-import type { ProjectMeta, Target } from "./types.ts";
+import type { FreezeFingerprint, ProjectMeta, Target } from "./types.ts";
 
 export const SCHEMA_VERSION = 1;
 export const META_FILENAME = "meta.json";
@@ -54,6 +54,8 @@ function normalizeMeta(m: ProjectMeta): ProjectMeta {
   m.submodules = m.submodules ?? { status: "none", count: 0, failed: [] };
   m.wiki = m.wiki ?? { status: "none" };
   m.release = m.release ?? { status: "none", count: 0, items: [] };
+  // 老 meta 没有 frozen 字段：视为正常跟踪
+  m.frozen = m.frozen ?? null;
   m.errors = m.errors ?? [];
   return m;
 }
@@ -119,6 +121,7 @@ export function defaultMeta(target: Target, info?: GhRepo): ProjectMeta {
     submodules: { status: "none", count: 0, failed: [] },
     wiki: { status: "none" },
     release: { status: "none", count: 0, items: [] },
+    frozen: null,
     headHistory: [],
     errors: [],
   };
@@ -203,4 +206,34 @@ export function parseReposFile(file: string): Target[] {
     targets.push({ ...src, fromReposFile: true, fromScan: false });
   }
   return targets;
+}
+
+/** 可单独冻结的同步阶段（"all" 表示整仓，见 types.ts 的 FreezeStage） */
+export const SYNC_STAGES = ["code", "wiki", "release"] as const;
+export type SyncStage = (typeof SYNC_STAGES)[number];
+
+/** 判断某个同步阶段是否被冻结 */
+export function isStageFrozen(meta: ProjectMeta, stage: SyncStage): boolean {
+  const f = meta.frozen;
+  if (!f || !Array.isArray(f.stages)) return false;
+  return f.stages.includes("all") || f.stages.includes(stage);
+}
+
+/** 整仓冻结：三个同步阶段都不再更新 */
+export function isFullyFrozen(meta: ProjectMeta): boolean {
+  return SYNC_STAGES.every((s) => isStageFrozen(meta, s));
+}
+
+/** 冻结瞬间的内容指纹：直接抄自 meta，不需要额外读盘 */
+export function freezeFingerprint(meta: ProjectMeta): FreezeFingerprint {
+  const releaseBytes = meta.release.items.reduce(
+    (sum, item) => sum + item.assets.reduce((s, a) => s + (a.localSize ?? 0), 0),
+    0,
+  );
+  return {
+    codeHead: meta.code.head ?? null,
+    codeSizePackKb: meta.code.sizePackKb ?? 0,
+    releaseCount: meta.release.count,
+    releaseBytes,
+  };
 }

@@ -114,6 +114,29 @@ export interface SyncError {
   message: string;
 }
 
+/** 冻结粒度：all=整仓；其余按阶段单独冻结 */
+export type FreezeStage = "all" | "code" | "wiki" | "release";
+
+/** 冻结瞬间的内容指纹，后续用于发现"冻结后又被改动" */
+export interface FreezeFingerprint {
+  codeHead: string | null;
+  codeSizePackKb: number;
+  releaseCount: number;
+  releaseBytes: number;
+}
+
+/**
+ * 冻结记录：只影响调度（sync 不再碰这个项目），不代表删除，
+ * 也不改变 code/wiki/release 的真实状态字段。
+ */
+export interface FreezeRecord {
+  at: string;
+  /** ["all"] 表示整仓冻结；也可只冻结某个阶段 */
+  stages: FreezeStage[];
+  note?: string | null;
+  fingerprint?: FreezeFingerprint | null;
+}
+
 /** 每个项目目录下的 meta.json */
 export interface ProjectMeta {
   schemaVersion: number;
@@ -158,6 +181,8 @@ export interface ProjectMeta {
   submodules: SubmoduleRecord;
   wiki: WikiRecord;
   release: ReleaseStageRecord;
+  /** 冻结记录；null/缺省=正常跟踪 */
+  frozen?: FreezeRecord | null;
   /** 最近 N 次 HEAD 变化，配合 refs/backup/* 防止旧提交被 gc */
   headHistory?: { at: string; sha: string }[];
   errors: SyncError[];

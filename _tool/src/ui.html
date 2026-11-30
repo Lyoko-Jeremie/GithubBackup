@@ -130,6 +130,8 @@
   }
   .tag.gone { color: var(--dim); border-color: var(--line); background: #1a2028; }
   .tag.src { color: #58a6ff; border-color: #1f4b7a; background: #12233a; }
+  .tag.frozen { color: #a371f7; border-color: #4b3a6b; background: #1e1730; }
+  tr.frozen td { color: var(--dim); }
   .warnmark { color: var(--err); cursor: help; margin-left: 4px; }
 
   #log {
@@ -304,9 +306,16 @@ function chip(status) {
 function rowHtml(p) {
   const sel = S.selected.has(p.name) ? " sel" : "";
   const run = S.activeNames.has(p.name) ? " running" : "";
+  const frozen = Boolean(p.frozen);
   const tags = [];
   if (p.kind === "git") tags.push('<span class="tag src">git</span>');
   if (p.pending) tags.push('<span class="tag">待备份</span>');
+  if (frozen) {
+    const tip = "已冻结于 " + fmtTime(p.frozen.at) + (p.frozen.note ? "\n备注：" + p.frozen.note : "")
+      + "\n\n冻结后 sync 不再访问该仓库（连 GitHub API 都不调用），备份内容与校验不受影响。"
+      + "\n点「解冻」可恢复跟踪。";
+    tags.push('<span class="tag frozen" title="' + esc(tip) + '">已冻结</span>');
+  }
   if (p.flags.gone) tags.push('<span class="tag gone">已消失</span>');
   if (p.flags.archived) tags.push('<span class="tag gone">归档</span>');
   if (p.flags.private) tags.push('<span class="tag gone">私有</span>');
@@ -326,11 +335,17 @@ function rowHtml(p) {
   const openBtn = p.dir
     ? '<button class="sm" data-open="' + esc(p.dir) + '" title="在资源管理器中打开">打开</button>'
     : "";
+  const freezeBtn = p.pending
+    ? ""
+    : frozen
+      ? '<button class="sm" data-thaw="' + esc(p.name) + '" title="恢复跟踪，下次同步继续更新">解冻</button>'
+      : '<button class="sm" data-freeze="' + esc(p.name) + '" title="冻结后不再追踪该仓库的更新（不删除备份）">冻结</button>';
 
-  return '<tr class="' + sel + run + '" data-name="' + esc(p.name) + '">'
-    + '<td><input type="checkbox" data-check="' + esc(p.name) + '"' + (S.selected.has(p.name) ? " checked" : "") + '></td>'
+  return '<tr class="' + (sel + run + (frozen ? " frozen" : "")).trim() + '" data-name="' + esc(p.name) + '">'
+    + '<td><input type="checkbox" data-check="' + esc(p.name) + '"'
+    + (frozen ? " disabled" : (S.selected.has(p.name) ? " checked" : "")) + '></td>'
     + '<td class="name"><a href="#" data-check2="' + esc(p.name) + '" title="' + esc(p.name) + '">' + esc(p.name) + "</a>"
-    + errMark + tags.join("") + " " + openBtn + "</td>"
+    + errMark + tags.join("") + " " + openBtn + freezeBtn + "</td>"
     + "<td>" + (p.kind === "git" ? '<span class="chip muted">git</span>' : '<span class="chip muted">GitHub</span>') + "</td>"
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.code.status)) + "</td>"
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.wiki.status)) + "</td>"
@@ -347,7 +362,8 @@ function renderTable() {
   const total = S.projects.reduce((s, p) => s + p.sizeBytes, 0);
   $("summary").textContent = "共 " + S.projects.length + " 个（已备份 " + backed + (pending ? " / 待备份 " + pending : "") + "）";
   $("foot").textContent = "占用 " + fmtBytes(total) + "　根目录 " + S.root;
-  $("checkAll").checked = S.projects.length > 0 && S.selected.size === S.projects.length;
+  const selectable = S.projects.filter((p) => !p.frozen);
+  $("checkAll").checked = selectable.length > 0 && selectable.every((p) => S.selected.has(p.name));
   updateButtons();
 }
 
@@ -357,9 +373,10 @@ async function loadProjects() {
     const data = await r.json();
     S.projects = data.projects || [];
     S.root = data.root || "";
-    // 丢掉已经不存在的选中项
+    // 丢掉已经不存在的选中项；冻结项不可选中
     const names = new Set(S.projects.map((p) => p.name));
     for (const n of S.selected) if (!names.has(n)) S.selected.delete(n);
+    for (const p of S.projects) if (p.frozen) S.selected.delete(p.name);
     renderTable();
     $("stateDot").className = "dot on";
   } catch (err) {
@@ -531,9 +548,18 @@ function handleEvent(ev) {
   }
 }
 
+const RUN_LABELS = {
+  sync: { running: "同步中…", done: "同步" },
+  new: { running: "同步新项目…", done: "同步新项目" },
+  verify: { running: "校验中…", done: "校验" },
+  freeze: { running: "冻结中…", done: "冻结" },
+  unfreeze: { running: "解冻中…", done: "解冻" },
+};
+
 async function run(cmd, only) {
   if (S.running) return;
   const opts = currentOptions();
+  const labels = RUN_LABELS[cmd] || { running: "运行中…", done: "任务" };
   const q = new URLSearchParams({ cmd });
   if (only && only.length) q.set("only", only.join(","));
   q.set("code", opts.code ? "1" : "0");
@@ -545,7 +571,7 @@ async function run(cmd, only) {
   q.set("force", opts.force ? "1" : "0");
   q.set("concurrency", String(opts.concurrency));
 
-  setRunning(true, cmd === "sync" ? "同步中…" : cmd === "new" ? "同步新项目…" : "校验中…");
+  setRunning(true, labels.running);
   $("log").innerHTML = "";
   clearProgress();
   try {
@@ -556,7 +582,7 @@ async function run(cmd, only) {
       appendLine("⚠ " + (j.error || "HTTP " + res.status), "warn");
       return;
     }
-    await consume(res, cmd === "sync" ? "同步" : cmd === "new" ? "同步新项目" : "校验");
+    await consume(res, labels.done);
   } catch (err) {
     setRunning(false, "就绪");
     appendLine("⚠ 请求失败：" + err, "warn");
@@ -641,7 +667,7 @@ $("reposCancel").onclick = () => $("reposDlg").close();
 
 $("checkAll").onchange = (e) => {
   S.selected.clear();
-  if (e.target.checked) for (const p of S.projects) S.selected.add(p.name);
+  if (e.target.checked) for (const p of S.projects) if (!p.frozen) S.selected.add(p.name);
   renderTable();
 };
 
@@ -653,14 +679,27 @@ $("rows").addEventListener("click", (e) => {
     });
     return;
   }
+  const fr = e.target.closest("[data-freeze]");
+  if (fr) {
+    run("freeze", [fr.dataset.freeze]);
+    return;
+  }
+  const th = e.target.closest("[data-thaw]");
+  if (th) {
+    run("unfreeze", [th.dataset.thaw]);
+    return;
+  }
   const check = e.target.closest("input[data-check]");
   if (check) {
     const name = check.dataset.check;
+    const proj = S.projects.find((x) => x.name === name);
+    if (proj && proj.frozen) return;
     if (check.checked) S.selected.add(name); else S.selected.delete(name);
     const tr = check.closest("tr");
     if (tr) tr.classList.toggle("sel", check.checked);
     updateButtons();
-    $("checkAll").checked = S.projects.length > 0 && S.selected.size === S.projects.length;
+    const selectable = S.projects.filter((p) => !p.frozen);
+    $("checkAll").checked = selectable.length > 0 && selectable.every((p) => S.selected.has(p.name));
     return;
   }
   const a = e.target.closest("[data-check2]");
@@ -668,7 +707,7 @@ $("rows").addEventListener("click", (e) => {
     e.preventDefault();
     const name = a.dataset.check2;
     const p = S.projects.find((x) => x.name === name);
-    if (!p) return;
+    if (!p || p.frozen) return;
     if (S.selected.has(name)) S.selected.delete(name); else S.selected.add(name);
     renderTable();
   }

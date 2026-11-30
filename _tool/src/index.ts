@@ -31,6 +31,9 @@ import {
   applyRepoInfo,
   defaultMeta,
   findProjectDirs,
+  freezeFingerprint,
+  isFullyFrozen,
+  isStageFrozen,
   metaPath,
   parseReposFile,
   readMeta,
@@ -40,7 +43,7 @@ import {
 import { sanitizeSegment } from "./paths.ts";
 import { syncReleases } from "./release.ts";
 import { parseSource, sourceFolderName, sourceKey, sourceLabel } from "./source.ts";
-import type { ProjectMeta, SyncError, Target } from "./types.ts";
+import type { FreezeFingerprint, ProjectMeta, SyncError, Target } from "./types.ts";
 import { syncWiki } from "./wiki.ts";
 
 /** 本地路径 / file:// 的传输速度不代表网络状况，不写入历史 */
@@ -53,7 +56,7 @@ function isNetworkUrl(url: string): boolean {
 
 interface SyncResult {
   label: string;
-  status: "ok" | "partial" | "error" | "gone";
+  status: "ok" | "partial" | "error" | "gone" | "frozen";
   messages: string[];
   releases: number;
   codeBytes: number;
@@ -156,6 +159,12 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
     throw new Error(`目录已存在但缺少 meta.json：${projectDir}（确认接管请加 --force）`);
   }
 
+  // 整仓冻结：在调用任何远程接口之前返回，连 GitHub API 都不碰
+  if (meta && isFullyFrozen(meta)) {
+    log.warn(`项目已冻结（${meta.frozen?.at ?? "-"}），跳过全部阶段，未访问远程；如需恢复更新请先执行 unfreeze`);
+    return { ...result, status: "frozen", messages: ["已冻结，跳过"] };
+  }
+
   let repoInfo: GhRepo | null = null;
   let apiError: Error | null = null;
   let notFound = false;
@@ -241,7 +250,7 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
 
   // ---------- code ----------
   const codeDir = join(projectDir, "code");
-  if (cfg.includeCode) {
+  if (cfg.includeCode && !isStageFrozen(meta, "code")) {
     try {
       const hasGit = existsSync(join(codeDir, ".git"));
       const oldHead = hasGit ? await getHead(codeDir) : null;
@@ -385,7 +394,7 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
   }
 
   // ---------- wiki（仅 GitHub：wiki 是 github.com 的 <repo>.wiki.git 约定） ----------
-  if (cfg.includeWiki && target.kind === "github") {
+  if (cfg.includeWiki && target.kind === "github" && !isStageFrozen(meta, "wiki")) {
     const wikiUrl = meta.url.wiki ?? `${meta.url.git.replace(/\.git$/, "")}.wiki.git`;
     meta.url.wiki = wikiUrl;
     meta.wiki = await syncWiki({
@@ -414,7 +423,7 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
   }
 
   // ---------- release（仅 GitHub：其他来源没有统一的 release API） ----------
-  if (cfg.includeRelease && target.kind === "github") {
+  if (cfg.includeRelease && target.kind === "github" && !isStageFrozen(meta, "release")) {
     log.info("同步 release…");
     meta.release = await syncReleases({
       projectDir,
@@ -461,10 +470,34 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
     targets = targets.filter((t) => !backed.has(sourceKey(t)));
     if (total > 0) log.info(`候选 ${total} 个，已备份跳过 ${total - targets.length} 个，本次处理 ${targets.length} 个新项目`);
   }
+
+  // 冻结项目不进队列：不占并发、不消耗时间预算，也不会发出任何网络请求
+  const frozenTargets: Target[] = [];
+  const activeTargets: Target[] = [];
+  for (const t of targets) {
+    const dir = join(cfg.rootDir, sourceFolderName(t));
+    let m: ProjectMeta | null = null;
+    try {
+      if (existsSync(metaPath(dir))) m = readMeta(dir);
+    } catch {
+      /* meta 损坏：交给 syncOne 统一报错，不在这里吞掉 */
+    }
+    if (m && isFullyFrozen(m)) frozenTargets.push(t);
+    else activeTargets.push(t);
+  }
+  if (frozenTargets.length > 0) {
+    log.info(`已冻结跳过 ${frozenTargets.length} 个（不访问远程）：${frozenTargets.map((t) => sourceLabel(t)).join(", ")}`);
+  }
+  targets = activeTargets;
+
   if (!cfg.token) {
     log.warn("未检测到 GitHub token（GH_TOKEN / GITHUB_TOKEN / GH_TOKEN.txt），匿名 API 仅 60 次/小时，release 较多时可能被限流");
   }
   if (targets.length === 0) {
+    if (frozenTargets.length > 0) {
+      log.ok(`本次目标全部已冻结（${frozenTargets.length} 个），未做任何网络请求；如需更新请先执行 unfreeze。`);
+      return;
+    }
     if (onlyNew) {
       log.ok("repos.txt 中的项目都已备份，没有新项目需要处理。");
       return;
@@ -489,6 +522,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
         results[index] = r;
         if (r.status === "ok") log.ok("同步完成");
         else if (r.status === "gone") log.warn("已不可访问");
+        else if (r.status === "frozen") log.info("已冻结，跳过");
         else log.warn(`完成但有 ${r.messages.length} 个问题`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -514,11 +548,98 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   log.section("汇总");
   log.info(`项目：${done.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}）`);
   log.info(`release：${releaseCount} 个，代码 ${formatBytes(codeBytes)}，资产 ${formatBytes(releaseBytes)}`);
+  if (frozenTargets.length > 0) log.info(`另有 ${frozenTargets.length} 个已冻结项目被跳过（不访问远程）`);
   for (const r of done.filter((x) => x.messages.length > 0)) {
     log.warn(`${r.label}: ${r.messages.join("；")}`);
   }
 
   if (count("error") > 0) process.exitCode = 1;
+}
+
+/**
+ * 冻结 / 解冻：只改本地 meta.json，不做任何网络请求。
+ * 冻结只影响调度（sync 不再访问该项目），备份内容与 verify 都不受影响。
+ */
+async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
+  const onlyKeys = new Set(
+    cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
+  );
+  if (onlyKeys.size === 0) {
+    log.error(`请用 --only 指定要${unfreeze ? "解冻" : "冻结"}的项目（owner/repo 或 git URL，多个用逗号分隔）`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const dirs = findProjectDirs(cfg.rootDir);
+  const matched = new Set<string>();
+  let changed = 0;
+  let failed = 0;
+
+  for (const dir of dirs) {
+    let meta: ProjectMeta;
+    try {
+      meta = readMeta(dir)!;
+    } catch (err) {
+      log.warn(`跳过无法读取的项目 ${dir}：${err instanceof Error ? err.message : String(err)}`);
+      failed++;
+      continue;
+    }
+    const key = sourceKey({ host: meta.id.host, path: meta.id.path });
+    if (!onlyKeys.has(key)) continue;
+    matched.add(key);
+    const label = sourceLabel(meta.id);
+
+    if (unfreeze) {
+      if (!meta.frozen) {
+        log.info(`${label} 未冻结，无需解冻`);
+        continue;
+      }
+      if (cfg.dryRun) {
+        log.info(`[dry-run] 将解冻 ${label}（冻结于 ${meta.frozen.at}）`);
+        continue;
+      }
+      meta.frozen = null;
+      await writeMetaAsync(dir, meta);
+      log.ok(`${label} 已解冻，下次 sync 恢复更新`);
+      changed++;
+      continue;
+    }
+
+    if (meta.frozen) {
+      log.info(`${label} 已于 ${meta.frozen.at} 冻结，跳过`);
+      continue;
+    }
+    if (meta.code.status !== "ok" && !cfg.allowIncomplete) {
+      log.error(
+        `${label} 代码备份尚未完整（code.status=${meta.code.status}），冻结会封存不完整数据；确认请加 --allow-incomplete`,
+      );
+      failed++;
+      continue;
+    }
+    if (cfg.dryRun) {
+      log.info(`[dry-run] 将冻结 ${label}`);
+      continue;
+    }
+    meta.frozen = {
+      at: new Date().toISOString(),
+      stages: ["all"],
+      note: cfg.freezeNote,
+      fingerprint: freezeFingerprint(meta),
+    };
+    await writeMetaAsync(dir, meta);
+    log.ok(`${label} 已冻结：sync 不再访问该仓库（备份与 verify 不受影响）`);
+    changed++;
+  }
+
+  for (const key of onlyKeys) {
+    if (matched.has(key)) continue;
+    log.warn(`${key}：未找到已备份项目（可能尚未备份）；只能冻结已备份的项目`);
+    failed++;
+  }
+
+  log.section(unfreeze ? "解冻汇总" : "冻结汇总");
+  log.info(`${unfreeze ? "解冻" : "冻结"} ${changed} 个${failed > 0 ? `，${failed} 个未处理` : ""}`);
+  if (failed > 0) process.exitCode = 1;
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -535,6 +656,7 @@ async function cmdList(cfg: Config): Promise<void> {
   const rows: string[][] = [];
   let totalCode = 0;
   let totalRelease = 0;
+  let frozenCount = 0;
   const onlyKeys = new Set(
     cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
   );
@@ -548,11 +670,12 @@ async function cmdList(cfg: Config): Promise<void> {
       continue;
     }
     if (onlyKeys.size > 0 && !onlyKeys.has(sourceKey({ host: meta.id.host, path: meta.id.path }))) continue;
+    if (meta.frozen) frozenCount++;
     const bytes = computeBytes(meta);
     totalCode += bytes.code;
     totalRelease += bytes.release;
     rows.push([
-      sourceLabel(meta.id),
+      sourceLabel(meta.id) + (meta.frozen ? " [冻结]" : ""),
       meta.id.kind === "github" ? "GitHub" : "git",
       meta.code.status === "ok" ? (meta.code.head ?? "-").slice(0, 8) : meta.code.status,
       meta.wiki.status,
@@ -568,7 +691,7 @@ async function cmdList(cfg: Config): Promise<void> {
   console.log(line(headers));
   console.log(widths.map((w) => "-".repeat(w)).join("  "));
   for (const row of rows) console.log(line(row));
-  console.log(`\n合计：代码 ${formatBytes(totalCode)}，release 资产 ${formatBytes(totalRelease)}`);
+  console.log(`\n合计：代码 ${formatBytes(totalCode)}，release 资产 ${formatBytes(totalRelease)}${frozenCount > 0 ? `；已冻结 ${frozenCount} 个（sync 不再访问）` : ""}`);
 }
 
 interface VerifyContext {
@@ -577,6 +700,32 @@ interface VerifyContext {
   assets: number;
   hashed: number;
   noBaseline: number;
+}
+
+/** 冻结项目：内容指纹漂移说明冻结后又被改动过（同步、手工 fetch、meta 被旧版工具改写等） */
+function checkFrozenDrift(
+  name: string,
+  meta: ProjectMeta,
+  frozen: FreezeFingerprint,
+  ctx: VerifyContext,
+): void {
+  const current = freezeFingerprint(meta);
+  if (frozen.codeHead && meta.code.head && frozen.codeHead !== meta.code.head) {
+    ctx.warnings.push(
+      `${name}: 冻结后代码 HEAD 发生变化（冻结时 ${frozen.codeHead.slice(0, 8)}，当前 ${meta.code.head.slice(0, 8)}）`,
+    );
+  }
+  if (frozen.codeSizePackKb !== current.codeSizePackKb) {
+    ctx.warnings.push(`${name}: 冻结后代码体积变化（${frozen.codeSizePackKb} → ${current.codeSizePackKb} KiB）`);
+  }
+  if (frozen.releaseCount !== current.releaseCount) {
+    ctx.warnings.push(`${name}: 冻结后 release 数量变化（${frozen.releaseCount} → ${current.releaseCount}）`);
+  }
+  if (frozen.releaseBytes !== current.releaseBytes) {
+    ctx.warnings.push(
+      `${name}: 冻结后 release 资产总大小变化（${frozen.releaseBytes} → ${current.releaseBytes} 字节）`,
+    );
+  }
 }
 
 /** 校验一个 git 仓库：.git 存在且可识别、HEAD 与记录一致、对象库 fsck */
@@ -775,6 +924,11 @@ async function cmdVerify(cfg: Config): Promise<void> {
     const { dir, meta, name } = job;
     try {
       await withLabel(name, async () => {
+        // 冻结项目：对比冻结瞬间的指纹，发现"冻结后又被外部改动"
+        const fp = meta.frozen?.fingerprint;
+        if (fp) {
+          checkFrozenDrift(name, meta, fp, ctx);
+        }
         // ---------- code ----------
         if (cfg.includeCode && meta.code.status !== "none") {
           log.info("校验 code…");
@@ -869,6 +1023,12 @@ async function main(): Promise<void> {
       break;
     case "new":
       await cmdSync(cfg, true);
+      break;
+    case "freeze":
+      await cmdFreeze(cfg);
+      break;
+    case "unfreeze":
+      await cmdFreeze(cfg, true);
       break;
   }
 }

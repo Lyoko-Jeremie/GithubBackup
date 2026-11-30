@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { registerSecret } from "./log.ts";
 import { loadNetSpeeds, loadSpeedHistory, parseRate, type NetSpeeds, type SpeedHistory } from "./netspeed.ts";
 
-export type Command = "sync" | "list" | "verify" | "new";
+export type Command = "sync" | "list" | "verify" | "new" | "freeze" | "unfreeze";
 
 export interface Config {
   rootDir: string;
@@ -49,6 +49,10 @@ export interface Config {
   retries: number;
   dryRun: boolean;
   force: boolean;
+  /** freeze 时写入 meta 的备注（原因/来源） */
+  freezeNote: string | null;
+  /** freeze 时允许封存尚未同步完整的项目 */
+  allowIncomplete: boolean;
   logDir: string;
 }
 
@@ -155,6 +159,8 @@ export function parseArgs(argv: string[]): Config {
     retries: 3,
     dryRun: false,
     force: false,
+    freezeNote: null,
+    allowIncomplete: false,
     logDir: join(TOOL_DIR, "logs"),
   };
 
@@ -177,6 +183,8 @@ export function parseArgs(argv: string[]): Config {
       case "list":
       case "verify":
       case "new":
+      case "freeze":
+      case "unfreeze":
         if (!commandSet) {
           cfg.command = arg;
           commandSet = true;
@@ -272,6 +280,12 @@ export function parseArgs(argv: string[]): Config {
       case "--force":
         cfg.force = true;
         break;
+      case "--reason":
+        cfg.freezeNote = next();
+        break;
+      case "--allow-incomplete":
+        cfg.allowIncomplete = true;
+        break;
       case "--help":
       case "-h":
         printHelp();
@@ -311,7 +325,7 @@ export function printHelp(): void {
   console.log(`代码仓库抢救性备份工具（GitHub / 其他 git 源）
 
 用法：
-  bun run _tool/src/index.ts [sync|list|verify] [选项]
+  bun run _tool/src/index.ts [sync|list|verify|new|freeze|unfreeze] [选项]
 
 命令：
   sync     创建/更新备份（默认）
@@ -319,6 +333,8 @@ export function printHelp(): void {
   list     列出已备份项目及状态
   verify   校验备份完整性：文件存在、大小、sha256、git 对象库（fsck）、
            wiki/submodule、release 记录与落盘一致性
+  freeze   冻结项目：之后 sync 不再访问它（连 API 都不调），备份原样保留
+  unfreeze 解冻项目：恢复跟踪，下次 sync 继续更新
 
 支持的来源：
   - GitHub：owner/repo、github.com/owner/repo、https://github.com/owner/repo
@@ -356,6 +372,8 @@ export function printHelp(): void {
   --retries <n>             网络重试次数，默认 3
   --dry-run                 只打印计划，不做修改
   --force                   目录已存在但无 meta.json 时强制接管
+  --reason <文本>           freeze 时写入 meta 的备注（冻结原因，可省略）
+  --allow-incomplete        freeze 时允许封存尚未同步完整的项目（默认拒绝）
   -h, --help                显示帮助
 
 网络速率配置（默认 <根>/net-speeds.json）：
@@ -373,5 +391,7 @@ export function printHelp(): void {
   bun run _tool/src/index.ts sync --only yt-dlp/yt-dlp
   bun run _tool/src/index.ts sync --only git.tartarus.org/simon/putty
   bun run _tool/src/index.ts list
+  bun run _tool/src/index.ts freeze --only yt-dlp/yt-dlp --reason "作者已弃坑"
+  bun run _tool/src/index.ts unfreeze --only yt-dlp/yt-dlp
 `);
 }

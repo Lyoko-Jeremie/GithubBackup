@@ -54,6 +54,8 @@ interface ProjectRow {
   submodules: { status: StageStatus; count: number; failed: number };
   lfs: { used: boolean; status: StageStatus };
   flags: { gone: boolean; archived: boolean; fork: boolean; private: boolean };
+  /** 冻结记录；null=正常跟踪 */
+  frozen: { at: string; note: string | null } | null;
   lastSyncAt: string | null;
   sizeBytes: number;
   errors: { stage: string; message: string }[];
@@ -119,6 +121,7 @@ function rowFromMeta(dir: string, meta: ProjectMeta): ProjectRow {
     },
     lastSyncAt: meta.timestamps.lastSyncAt ?? meta.code.lastSyncAt ?? null,
     sizeBytes: metaSize(meta),
+    frozen: meta.frozen ? { at: meta.frozen.at, note: meta.frozen.note ?? null } : null,
     errors: meta.errors.slice(-8).map((e) => ({ stage: e.stage, message: e.message })),
   };
 }
@@ -145,6 +148,7 @@ function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: bo
         host: "github.com",
         pending: false,
         ...emptyStages(),
+        frozen: null,
         lastSyncAt: null,
         sizeBytes: 0,
         errors: [{ stage: "meta", message: "meta.json 无法读取（可能损坏）" }],
@@ -172,6 +176,7 @@ function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: bo
       host: t.host,
       pending: true,
       ...emptyStages(),
+      frozen: null,
       lastSyncAt: null,
       sizeBytes: 0,
       errors: [],
@@ -350,15 +355,19 @@ class LineSink {
 function buildArgs(cmd: string, only: string[], opts: RunOptions): string[] {
   const args = ["run", INDEX_TS, cmd];
   if (only.length > 0) args.push("--only", only.join(","));
-  if (!opts.code) args.push("--no-code");
-  if (!opts.wiki) args.push("--no-wiki");
-  if (!opts.release) args.push("--no-release");
-  if (!opts.lfs) args.push("--no-lfs");
-  if (cmd === "verify") {
-    if (!opts.hash) args.push("--no-hash");
-    if (opts.deep) args.push("--deep");
-  } else if (opts.force) {
-    args.push("--force");
+  // 冻结/解冻只改 meta：不需要阶段开关、哈希、深校验或强制接管
+  const isFreeze = cmd === "freeze" || cmd === "unfreeze";
+  if (!isFreeze) {
+    if (!opts.code) args.push("--no-code");
+    if (!opts.wiki) args.push("--no-wiki");
+    if (!opts.release) args.push("--no-release");
+    if (!opts.lfs) args.push("--no-lfs");
+    if (cmd === "verify") {
+      if (!opts.hash) args.push("--no-hash");
+      if (opts.deep) args.push("--deep");
+    } else if (opts.force) {
+      args.push("--force");
+    }
   }
   // 界面的「并发」只对项目级生效；资产并发沿用 CLI 默认值
   args.push("--concurrency", String(opts.concurrency));
@@ -526,7 +535,7 @@ function json(data: unknown, status = 200): Response {
 
 function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOptions } | { error: string } {
   const cmd = url.searchParams.get("cmd") ?? "sync";
-  if (!["sync", "new", "verify"].includes(cmd)) return { error: `未知命令：${cmd}` };
+  if (!["sync", "new", "verify", "freeze", "unfreeze"].includes(cmd)) return { error: `未知命令：${cmd}` };
   const only = (url.searchParams.get("only") ?? "")
     .split(",")
     .map((s) => s.trim())

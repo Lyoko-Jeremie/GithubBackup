@@ -58,7 +58,7 @@ bun run src/index.ts sync --only junegunn/fzf
 bun run src/index.ts sync --only https://git.tartarus.org/simon/putty.git   # 非 GitHub 来源直接写 URL
 ```
 
-Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`、`verify.bat`、`ui.bat`：它们会自动进入 `_tool` 目录，附加参数直接接在后面（如 `sync.bat --only owner/repo`）。五个脚本采用 GBK 编码，只在调用 bun 前切一次 UTF-8 代码页，之后不再切回——切回会让 cmd 清空已显示的输出。
+Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`、`verify.bat`、`freeze.bat`、`unfreeze.bat`、`ui.bat`：它们会自动进入 `_tool` 目录，附加参数直接接在后面（如 `sync.bat --only owner/repo`）。七个脚本采用 GBK 编码，只在调用 bun 前切一次 UTF-8 代码页，之后不再切回——切回会让 cmd 清空已显示的输出。
 
 注意：`chcp 65001` 之后 cmd 会按 UTF-8 解码脚本的后续行，GBK 中文在那里必然乱码（表现为一串方框）。所以脚本里的中文提示只能写在切换代码页之前，切到 65001 后只放 ASCII，或者干脆把提示交给程序自己输出。
 
@@ -129,6 +129,22 @@ git worktree add ../old-backup rescue
 - `--only <目标>` 可只校验指定项目，写法与 `sync` 相同（`owner/repo` 或 git URL）。
 - 发现问题时进程退出码为 1，警告（如备份目录里的额外文件）不影响退出码。
 
+## 冻结（freeze / unfreeze）
+
+某个仓库不再需要跟踪更新（已归档、长期不活跃、更新太吵），但又不想删掉已备份的内容时，可以「冻结」它——冻结后 `sync` 直接跳过，连网络请求都不发：
+
+```bash
+bun run src/index.ts freeze --only junegunn/fzf --reason "已归档，不再关注"
+bun run src/index.ts unfreeze --only junegunn/fzf
+```
+
+- 冻结的项目在 `sync`（含界面上的「同步全部 / 同步选中」）里被直接过滤掉：不 `git fetch`、不调 GitHub API、不查 release，不消耗 token 限流，也不会因为远程 404/改名在日志里反复报错；
+- 备份目录、`refs/backup/` 保护的历史、release 资产全部原样保留；`verify` 仍然会校验它（冻结不是删除，只是不再更新）；
+- 状态写在 `meta.json` 的 `frozen` 字段（冻结时间、备注、可选阶段、当时指纹），不是独立文件，也不是删 `repos.txt` 的行——项目是靠扫描根目录发现的，删清单行不会让它消失；
+- `--only` 必填，且只能冻结已备份完成的项目（`code.status = ok`）；未完成的项目默认拒绝，加 `--allow-incomplete` 才放行，避免把半截备份冻成「永远不补」；
+- `list` 中冻结项目带 `[冻结]` 标记；界面里是紫色「已冻结」标签，不能勾选，行右侧的按钮在「冻结 / 解冻」间切换（走与同步相同的单任务通道，不会与正在跑的任务并发写 `meta.json`）；
+- 冻结时顺手记录指纹（HEAD、代码大小、release 数量与总大小）。之后 `verify` 若发现本地备份与指纹不一致，会提示「冻结后备份发生变化」——通常意味着有人手工改过备份目录。
+
 ## meta.json
 
 `meta.json` 是每个项目的唯一真相，`sync` 会自动遍历根目录下所有含它的文件夹。主要字段：
@@ -152,6 +168,7 @@ git worktree add ../old-backup rescue
   "submodules": { "status": "none", "count": 0, "failed": [] },
   "wiki": { "status": "ok", "head": "..." },
   "release": { "status": "ok", "count": 12, "items": [ /* 每个 tag 及其资产 */ ] },
+  "frozen": { "at": "...", "stages": ["all"], "note": "...", "fingerprint": { "codeHead": "...", "codeSizePackKb": 1234, "releaseCount": 12, "releaseBytes": 5678 } },
   "headHistory": [ { "at": "...", "sha": "..." } ],
   "errors": []
 }
@@ -160,6 +177,7 @@ git worktree add ../old-backup rescue
 - `id.kind`：`github` 走平台 API，`git` 只备份代码；老版本 meta 没有该字段时按 GitHub 处理；
 - `id.host` / `id.path`：来源主机与仓库路径（可含多级 group），用于区分不同站点的同名仓库；
 - `flags.gone = true`：远程已删除或转私有，本地备份保留、不再重试（仅 GitHub）；
+- `frozen`：非空表示已冻结，`stages` 目前固定 `["all"]`（预留按 code/wiki/release 分段冻结），`fingerprint` 是冻结时的快照，供 `verify` 对比；
 - `status`：`ok | partial | error | absent | none | skipped`，一个阶段失败不影响其他阶段；
 - `errors`：最近一次同步的问题列表。
 
@@ -194,6 +212,8 @@ bun run src/index.ts sync --help
 --concurrency <n>        项目级并发，默认 2（1~8）
 --asset-concurrency <n>  release 资产并发，默认 4（1~16）
 --force                  目录已存在但没有 meta.json 时强制接管
+--reason <text>          freeze 时记录备注（原因）
+--allow-incomplete       freeze 时允许冻结尚未备份完成的项目
 --dry-run                只打印计划
 ```
 
