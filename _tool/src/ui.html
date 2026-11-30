@@ -124,6 +124,7 @@
   .chip.warn { color: var(--warn); background: #2b2413; border-color: #56451c; }
   .chip.err { color: var(--err); background: #2d1618; border-color: #5a2a2a; }
   .chip.muted { color: var(--dim); background: #1a2028; border-color: #2a333d; }
+  .chip.frozen { color: #a371f7; background: #1e1730; border-color: #4b3a6b; }
   .tag {
     font-size: 11px; color: var(--warn); border: 1px solid #56451c;
     background: #2b2413; border-radius: 4px; padding: 0 4px; margin-left: 6px;
@@ -220,6 +221,7 @@
             <th>release</th>
             <th class="num">大小</th>
             <th>最后同步</th>
+            <th>冻结</th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>
@@ -352,11 +354,16 @@ function rowHtml(p) {
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.release.status) + (p.release.count ? ' <span class="mono">' + p.release.count + "</span>" : "")) + "</td>"
     + '<td class="num">' + (p.pending ? "-" : fmtBytes(p.sizeBytes)) + "</td>"
     + '<td class="mono">' + (p.pending ? "从未" : fmtTime(p.lastSyncAt)) + "</td>"
+    + "<td>" + (p.pending
+      ? '<span class="chip muted">-</span>'
+      : frozen
+        ? '<span class="chip frozen" title="冻结于 ' + esc(fmtTime(p.frozen.at)) + (p.frozen.note ? " · 备注：" + esc(p.frozen.note) : "") + '">已冻结</span>'
+        : '<span class="chip muted" title="sync 会继续跟踪该仓库的更新">跟踪中</span>') + "</td>"
     + "</tr>";
 }
 
 function renderTable() {
-  $("rows").innerHTML = S.projects.map(rowHtml).join("") || '<tr><td colspan="8" style="color:var(--dim)">暂无项目</td></tr>';
+  $("rows").innerHTML = S.projects.map(rowHtml).join("") || '<tr><td colspan="9" style="color:var(--dim)">暂无项目</td></tr>';
   const backed = S.projects.filter((p) => !p.pending).length;
   const pending = S.projects.length - backed;
   const total = S.projects.reduce((s, p) => s + p.sizeBytes, 0);
