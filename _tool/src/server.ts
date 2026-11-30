@@ -548,7 +548,7 @@ function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOption
     return v === null ? fallback : v === "1";
   };
   const concNum = Number(url.searchParams.get("concurrency") ?? "");
-  const concurrency = Number.isInteger(concNum) && concNum >= 1 && concNum <= 8 ? concNum : 2;
+  const concurrency = Number.isInteger(concNum) && concNum >= 1 && concNum <= 8 ? concNum : 8;
   const opts: RunOptions = {
     code: flag("code", true),
     wiki: flag("wiki", true),

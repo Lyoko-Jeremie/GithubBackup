@@ -188,7 +188,7 @@
     <label><input type="checkbox" id="optLfs" checked>LFS</label>
     <label><input type="checkbox" id="optDeep">深度校验</label>
     <label title="目录已存在但没有 meta.json 时强制接管；目录里若放着别的数据会一并接管，慎用"><input type="checkbox" id="optForce">强制接管</label>
-    <label title="同时同步/校验的项目数（1~8）">并发 <input type="number" id="optConcurrency" min="1" max="8" step="1" value="2"></label>
+    <label title="同时同步/校验的项目数（1~8）">并发 <input type="number" id="optConcurrency" min="1" max="8" step="1" value="8"></label>
   </div>
   <div class="spacer"></div>
   <div class="actions">
@@ -363,7 +363,9 @@ function rowHtml(p) {
 }
 
 function renderTable() {
-  $("rows").innerHTML = S.projects.map(rowHtml).join("") || '<tr><td colspan="9" style="color:var(--dim)">暂无项目</td></tr>';
+  // 已冻结的项目排在最后（稳定排序，其余保持原有顺序）
+  const ordered = [...S.projects].sort((a, b) => (a.frozen ? 1 : 0) - (b.frozen ? 1 : 0));
+  $("rows").innerHTML = ordered.map(rowHtml).join("") || '<tr><td colspan="9" style="color:var(--dim)">暂无项目</td></tr>';
   const backed = S.projects.filter((p) => !p.pending).length;
   const pending = S.projects.length - backed;
   const total = S.projects.reduce((s, p) => s + p.sizeBytes, 0);
@@ -479,7 +481,7 @@ function currentOptions() {
     hash: true,
     deep: $("optDeep").checked,
     force: $("optForce").checked,
-    concurrency: Number.isInteger(conc) && conc >= 1 && conc <= 8 ? conc : 2,
+    concurrency: Number.isInteger(conc) && conc >= 1 && conc <= 8 ? conc : 8,
   };
 }
 
