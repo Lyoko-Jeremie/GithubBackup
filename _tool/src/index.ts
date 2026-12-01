@@ -324,8 +324,15 @@ async function syncOne(
           return { ...result, status: "gone", messages: ["仓库已不可访问（404）"] };
         }
         log.warn(`API 获取失败，使用本地 meta 继续更新：${apiError?.message}`);
-      } else {
+      } else if (notFound) {
         throw new Error(`无法获取仓库信息：${apiError?.message}`);
+      } else {
+        // 新项目且 API 失败（限流/断网/超时）：平台信息拿不到也要先试 git 克隆。
+        // 代码与 wiki 只依赖 git，release 需要 API，会在自己的阶段单独报错。
+        log.warn(
+          `API 获取失败（${apiError?.message}），仍继续尝试 git 克隆代码/wiki；` +
+            `release 依赖 API，将在该阶段单独判定`,
+        );
       }
     }
   }
@@ -507,53 +514,75 @@ async function syncOne(
   }
 
   // ---------- wiki（仅 GitHub：wiki 是 github.com 的 <repo>.wiki.git 约定） ----------
+  // 三段（code/wiki/release）互相独立：本段抛错只记 wiki 失败，release 照常执行
   if (cfg.includeWiki && target.kind === "github" && !isStageFrozen(meta, "wiki")) {
     const wikiUrl = meta.url.wiki ?? `${meta.url.git.replace(/\.git$/, "")}.wiki.git`;
     meta.url.wiki = wikiUrl;
-    meta.wiki = await syncWiki({
-      projectDir,
-      wikiUrl,
-      token: cfg.token,
-      dryRun: cfg.dryRun,
-      budgetMs: cfg.timeBudgetSec > 0 ? cfg.timeBudgetSec * 1000 : 0,
-      partial: cfg.partial,
-      deepenStep,
-      filterLimits: plan.filterLimits,
-      retries: cfg.retries,
-      speedHistoryFile: cfg.speedHistoryFile,
-      host: target.host,
-      recordSpeed: true,
-    });
-    if (meta.wiki.status === "error") {
-      errors.push({ at: now(), stage: "wiki", message: meta.wiki.error ?? "wiki 同步失败" });
-    } else if (meta.wiki.status === "partial") {
-      errors.push({ at: now(), stage: "wiki", message: meta.wiki.error ?? "wiki 工作区不完整" });
-    } else if (meta.wiki.status === "absent") {
-      log.info("该仓库没有 wiki");
-    } else if (meta.wiki.status === "ok") {
-      log.info("wiki 已同步");
+    try {
+      meta.wiki = await syncWiki({
+        projectDir,
+        wikiUrl,
+        token: cfg.token,
+        dryRun: cfg.dryRun,
+        budgetMs: cfg.timeBudgetSec > 0 ? cfg.timeBudgetSec * 1000 : 0,
+        partial: cfg.partial,
+        deepenStep,
+        filterLimits: plan.filterLimits,
+        retries: cfg.retries,
+        speedHistoryFile: cfg.speedHistoryFile,
+        host: target.host,
+        recordSpeed: true,
+      });
+      if (meta.wiki.status === "error") {
+        errors.push({ at: now(), stage: "wiki", message: meta.wiki.error ?? "wiki 同步失败" });
+      } else if (meta.wiki.status === "partial") {
+        errors.push({ at: now(), stage: "wiki", message: meta.wiki.error ?? "wiki 工作区不完整" });
+      } else if (meta.wiki.status === "absent") {
+        log.info("该仓库没有 wiki");
+      } else if (meta.wiki.status === "ok") {
+        log.info("wiki 已同步");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      meta.wiki = { ...meta.wiki, status: "error", lastSyncAt: now(), error: msg };
+      errors.push({ at: now(), stage: "wiki", message: msg });
+      log.error(`wiki 同步失败（不影响 release 阶段）：${msg}`);
     }
   }
 
   // ---------- release（仅 GitHub：其他来源没有统一的 release API） ----------
   if (cfg.includeRelease && target.kind === "github" && !isStageFrozen(meta, "release")) {
     log.info("同步 release…");
-    meta.release = await syncReleases({
-      projectDir,
-      owner: meta.id.owner,
-      repo: meta.id.repo,
-      gh,
-      token: cfg.token,
-      isPrivate: meta.flags.private,
-      retries: cfg.retries,
-      assetConcurrency: cfg.assetConcurrency,
-      includeDrafts: cfg.includeDrafts,
-      dryRun: cfg.dryRun,
-      prev: meta.release,
-    });
-    result.releases = meta.release.count;
-    if (meta.release.status !== "ok") {
-      errors.push({ at: now(), stage: "release", message: meta.release.error ?? "release 同步不完整" });
+    try {
+      meta.release = await syncReleases({
+        projectDir,
+        owner: meta.id.owner,
+        repo: meta.id.repo,
+        gh,
+        token: cfg.token,
+        isPrivate: meta.flags.private,
+        retries: cfg.retries,
+        assetConcurrency: cfg.assetConcurrency,
+        includeDrafts: cfg.includeDrafts,
+        dryRun: cfg.dryRun,
+        prev: meta.release,
+      });
+      result.releases = meta.release.count;
+      if (meta.release.status !== "ok") {
+        errors.push({ at: now(), stage: "release", message: meta.release.error ?? "release 同步不完整" });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // 保留上一轮记录与已落盘的资产，只把状态标成 error
+      meta.release = {
+        ...(meta.release ?? { status: "error", count: 0, items: [] }),
+        status: "error",
+        lastSyncAt: now(),
+        error: msg,
+      };
+      result.releases = meta.release.count;
+      errors.push({ at: now(), stage: "release", message: msg });
+      log.error(`release 同步失败（不影响已完成的 code/wiki）：${msg}`);
     }
   }
 
