@@ -2,7 +2,7 @@
   "_comment": "冷启动/回退用的预期速率（B/KB/MB/GB，1024 进制，可带 /s）。实际分档优先用 net-speed-history.json 里该域名的历史实测中位数，这里只在没有历史时生效；--net-speed 可临时覆盖。支持 *.example.com 通配。",
   "default": "2MB",
   "hosts": {
-    "github.com": "300KB",
+    "github.com": "10MB",
     "gitlab.com": "1MB",
     "gitee.com": "5MB"
   }
