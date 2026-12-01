@@ -192,13 +192,50 @@
   dialog .msg.err { color: var(--err); white-space: pre-wrap; }
   dialog textarea.small { height: 20vh; min-height: 96px; }
   dialog#readmeDlg { width: min(920px, 94vw); }
-  #readmeMeta { margin-left: 8px; font-weight: 400; font-size: 12px; }
+  #readmeDlg h3 { display: flex; align-items: center; gap: 8px; }
+  #readmeMeta { font-weight: 400; font-size: 12px; }
   #readmeBody {
-    margin: 0; padding: 12px 16px; max-height: 68vh; overflow: auto;
+    margin: 0; padding: 14px 18px; max-height: 68vh; overflow: auto;
     background: #0b0f14; border-top: 1px solid var(--line);
-    font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
-    white-space: pre-wrap; word-break: break-word; color: var(--text);
+    color: var(--text); font-size: 13.5px; line-height: 1.7;
+    word-break: break-word;
   }
+  #readmeBody.raw {
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
+    white-space: pre-wrap;
+  }
+  #readmeBody.md h1, #readmeBody.md h2, #readmeBody.md h3, #readmeBody.md h4, #readmeBody.md h5, #readmeBody.md h6 {
+    margin: 1.1em 0 .5em; line-height: 1.3; font-weight: 600;
+  }
+  #readmeBody.md h1 { font-size: 1.6em; border-bottom: 1px solid var(--line); padding-bottom: .3em; }
+  #readmeBody.md h2 { font-size: 1.35em; border-bottom: 1px solid var(--line); padding-bottom: .25em; }
+  #readmeBody.md h3 { font-size: 1.15em; }
+  #readmeBody.md p { margin: .6em 0; }
+  #readmeBody.md a { color: var(--accent); text-decoration: none; }
+  #readmeBody.md a:hover { text-decoration: underline; }
+  #readmeBody.md ul, #readmeBody.md ol { margin: .5em 0; padding-left: 1.6em; }
+  #readmeBody.md li { margin: .25em 0; }
+  #readmeBody.md li.task { list-style: none; margin-left: -1.1em; }
+  #readmeBody.md blockquote {
+    margin: .7em 0; padding: .2em 1em; color: var(--dim);
+    border-left: 3px solid var(--line); background: #0f141a;
+  }
+  #readmeBody.md hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
+  #readmeBody.md code {
+    font-family: var(--mono); font-size: .92em;
+    background: #1a222c; border: 1px solid var(--line); border-radius: 4px;
+    padding: .1em .35em;
+  }
+  #readmeBody.md pre.code {
+    margin: .7em 0; padding: 10px 14px; overflow: auto;
+    background: #080c11; border: 1px solid var(--line); border-radius: 6px;
+  }
+  #readmeBody.md pre.code code { background: none; border: 0; padding: 0; font-size: 12px; line-height: 1.55; color: var(--text); }
+  #readmeBody.md table { border-collapse: collapse; margin: .8em 0; font-size: 12.5px; }
+  #readmeBody.md th, #readmeBody.md td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; white-space: normal; }
+  #readmeBody.md th { background: var(--panel2); }
+  #readmeBody.md img { max-width: 100%; vertical-align: middle; }
+  #readmeBody.md del { color: var(--dim); }
   #addPreview { margin-top: 10px; max-height: 26vh; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.65; }
   #addPreview:empty { display: none; }
   #addPreview div { white-space: pre-wrap; word-break: break-all; }
@@ -331,8 +368,8 @@
 </dialog>
 
 <dialog id="readmeDlg">
-  <h3><span id="readmeTitle">README</span><span id="readmeMeta" class="hint"></span></h3>
-  <pre id="readmeBody">读取中…</pre>
+  <h3><span id="readmeTitle">README</span><span id="readmeMeta" class="hint"></span><span class="spacer"></span><button id="readmeToggle" class="sm">源码</button></h3>
+  <div id="readmeBody" class="md">读取中…</div>
 </dialog>
 
 <script>
@@ -926,11 +963,181 @@ async function deleteGroup(name) {
 
 // ---------------------------------------------------------------- README 预览
 
-async function openReadme(dir, name) {
+/** README 原文与渲染结果，供「源码 / 渲染」切换 */
+let readmeRaw = "";
+let readmeRendered = "";
+
+/** 只放行安全协议，避免 javascript: 等链接 */
+function safeUrl(url) {
+  const u = String(url).trim();
+  return /^(https?:\/\/|mailto:|#|\/|\.{1,2}\/)/i.test(u) ? u : null;
+}
+
+/** 行内 markdown：代码/图片/链接/粗斜体/删除线；所有文本先转义，HTML 不会被执行 */
+function mdInline(raw) {
+  const slots = [];
+  const hold = (html) => {
+    slots.push(html);
+    return "\u0000" + (slots.length - 1) + "\u0000";
+  };
+  let s = String(raw);
+  s = s.replace(/`([^`]+)`/g, (m, code) => hold("<code>" + esc(code) + "</code>"));
+  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (m, alt, url, title) => {
+    const u = safeUrl(url);
+    if (!u) return m;
+    return hold(
+      '<img src="' + esc(u) + '" alt="' + esc(alt) + '"' +
+        (title ? ' title="' + esc(title) + '"' : "") + ' loading="lazy">',
+    );
+  });
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (m, label, url, title) => {
+    const u = safeUrl(url);
+    if (!u) return m;
+    return hold(
+      '<a href="' + esc(u) + '"' + (title ? ' title="' + esc(title) + '"' : "") +
+        ' target="_blank" rel="noreferrer">' + esc(label) + "</a>",
+    );
+  });
+  s = s.replace(/(https?:\/\/[^\s<>()\]]+)/g, (m, url) =>
+    hold('<a href="' + esc(url) + '" target="_blank" rel="noreferrer">' + esc(url) + "</a>"),
+  );
+  s = esc(s);
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^\w*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+  // 嵌套标记（如 [![badge](img)](link)）会产生占位符套占位符，循环展开到干净为止
+  let prev;
+  do {
+    prev = s;
+    s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => slots[Number(i)] ?? "");
+  } while (s !== prev);
+  return s;
+}
+
+function splitTableRow(row) {
+  let s = row.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+/** 轻量 markdown 渲染：标题/段落/列表/引用/代码块/表格/分隔线；不执行任何 HTML */
+function renderMarkdown(src) {
+  const lines = String(src).replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  const isBlockStart = (line) =>
+    /^(#{1,6}\s|```|~~~|\s*>|\s*([-*+]|\d+\.)\s|\s*([-*_])\s*(\3\s*){2,}$)/.test(line);
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    // 代码块
+    const fence = line.match(/^\s*(```|~~~)(.*)$/);
+    if (fence) {
+      const mark = fence[1];
+      const lang = fence[2].trim();
+      const buf = [];
+      i++;
+      while (i < lines.length && !new RegExp("^\\s*" + mark).test(lines[i])) { buf.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      out.push(
+        '<pre class="code"><code' + (lang ? ' class="lang-' + esc(lang) + '"' : "") + ">" +
+          esc(buf.join("\n")) + "</code></pre>",
+      );
+      continue;
+    }
+
+    // 标题
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if (h) {
+      const lv = h[1].length;
+      out.push("<h" + lv + ">" + mdInline(h[2].replace(/\s+#+\s*$/, "")) + "</h" + lv + ">");
+      i++;
+      continue;
+    }
+
+    // 分隔线
+    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) { out.push("<hr>"); i++; continue; }
+
+    // 引用
+    if (/^\s*>/.test(line)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) { buf.push(lines[i].replace(/^\s*>\s?/, "")); i++; }
+      out.push("<blockquote>" + renderMarkdown(buf.join("\n")) + "</blockquote>");
+      continue;
+    }
+
+    // 表格
+    if (
+      line.includes("|") && i + 1 < lines.length &&
+      /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])
+    ) {
+      const head = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      out.push(
+        "<table><thead><tr>" + head.map((c) => "<th>" + mdInline(c) + "</th>").join("") + "</tr></thead><tbody>" +
+          rows.map((r) => "<tr>" + head.map((_, k) => "<td>" + mdInline(r[k] ?? "") + "</td>").join("") + "</tr>").join("") +
+          "</tbody></table>",
+      );
+      continue;
+    }
+
+    // 行内 HTML 标题（如 <h2 id="td_0">书源</h2>）：保留文本与层级，丢弃标签
+    const htmlHeading = line.match(/^\s*<h([1-6])(?:\s[^>]*)?>([\s\S]*?)<\/h\1>\s*$/i);
+    if (htmlHeading) {
+      out.push("<h" + htmlHeading[1] + ">" + mdInline(htmlHeading[2]) + "</h" + htmlHeading[1] + ">");
+      i++;
+      continue;
+    }
+
+    // 纯 HTML 标签行（div/details/summary 等）：跳过，避免整屏源码
+    if (/^\s*<\/?[a-zA-Z][^>]*>\s*$/.test(line)) { i++; continue; }
+
+    // 列表
+    if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
+      const ordered = /^\s*\d+\.\s+/.test(line);
+      const items = [];
+      while (i < lines.length && /^\s*([-*+]|\d+\.)\s+/.test(lines[i])) {
+        const m = lines[i].match(/^\s*(?:[-*+]|\d+\.)\s+(.*)$/);
+        const content = m[1];
+        const task = content.match(/^\[([ xX])\]\s+(.*)$/);
+        if (task) {
+          const done = task[1].toLowerCase() === "x";
+          items.push('<li class="task">' + (done ? "☑" : "☐") + " " + mdInline(task[2]) + "</li>");
+        } else {
+          items.push("<li>" + mdInline(content) + "</li>");
+        }
+        i++;
+      }
+      out.push((ordered ? "<ol>" : "<ul>") + items.join("") + (ordered ? "</ol>" : "</ul>"));
+      continue;
+    }
+
+    // 段落
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) { buf.push(lines[i].trim()); i++; }
+    if (buf.length === 0) { buf.push(line.trim()); i++; }
+    out.push("<p>" + mdInline(buf.join(" ")) + "</p>");
+  }
+  return out.join("\n");
+}
+
+async function openReadme(dir) {
   const proj = S.projects.find((p) => p.dir === dir);
-  const title = proj ? proj.name : name || "README";
+  const title = proj ? proj.name : "README";
+  readmeRaw = "";
+  readmeRendered = "";
   $("readmeTitle").textContent = title + " · README";
   $("readmeMeta").textContent = "";
+  $("readmeToggle").textContent = "源码";
+  $("readmeBody").className = "md";
   $("readmeBody").textContent = "读取中…";
   $("readmeDlg").showModal();
   try {
@@ -942,9 +1149,24 @@ async function openReadme(dir, name) {
     }
     $("readmeTitle").textContent = title + " · " + j.name;
     $("readmeMeta").textContent = fmtBytes(j.size) + (j.truncated ? " · 已截断（仅显示前 256KB）" : "");
-    $("readmeBody").textContent = j.text || "（空文件）";
+    readmeRaw = j.text || "";
+    readmeRendered = renderMarkdown(readmeRaw);
+    $("readmeBody").innerHTML = readmeRendered || "（空文件）";
   } catch (err) {
     $("readmeBody").textContent = "读取失败：" + err;
+  }
+}
+
+function toggleReadme() {
+  const body = $("readmeBody");
+  if (body.classList.contains("raw")) {
+    body.className = "md";
+    body.innerHTML = readmeRendered || "（空文件）";
+    $("readmeToggle").textContent = "源码";
+  } else {
+    body.className = "raw";
+    body.textContent = readmeRaw || "（空文件）";
+    $("readmeToggle").textContent = "渲染";
   }
 }
 
@@ -1079,6 +1301,7 @@ $("reposCancel").onclick = () => $("reposDlg").close();
 $("readmeDlg").addEventListener("click", (e) => {
   if (e.target === $("readmeDlg")) $("readmeDlg").close();
 });
+$("readmeToggle").onclick = toggleReadme;
 
 $("checkAll").onchange = (e) => {
   S.selected.clear();
