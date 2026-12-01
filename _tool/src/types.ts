@@ -44,7 +44,7 @@ export interface ReleaseRecord {
   remote: boolean;
 }
 
-export type StageStatus = "ok" | "partial" | "error" | "absent" | "none" | "skipped";
+export type StageStatus = "ok" | "partial" | "error" | "absent" | "none" | "skipped" | "empty";
 
 /** 一个被覆盖/移动/消失的引用，来自 fetch 前后对比或 ls-remote */
 export interface RefRewrite {

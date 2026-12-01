@@ -34,6 +34,14 @@ export class BudgetExceededError extends Error {
   }
 }
 
+/** 远程仓库是空的（没有任何分支/tag）：git fetch 会静默 exit 1，重试无意义 */
+export class EmptyRepositoryError extends Error {
+  constructor(message = "远程仓库为空（没有任何分支或 tag）") {
+    super(message);
+    this.name = "EmptyRepositoryError";
+  }
+}
+
 interface GitOptions {
   cwd?: string;
   token?: string | null;
@@ -488,6 +496,12 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
   };
 
   const hasRefs = await hasRemoteRefs(repoDir);
+  // 空仓库（远程没有任何 refs）：git fetch 会静默 exit 1，重试也不会成功。
+  // 只在本地区间为空时多探一次 ls-remote，正常仓库不增加额外请求。
+  if (!hasRefs) {
+    const remoteRefs = await listRemoteRefs(repoDir, ctx.token, opts.tokenHosts);
+    if (remoteRefs !== null && remoteRefs.size === 0) throw new EmptyRepositoryError();
+  }
   const shallow = await isShallowRepo(repoDir);
   const promisor = await hasPromisor(repoDir);
 

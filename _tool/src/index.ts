@@ -11,6 +11,7 @@ import {
   checkoutBranch,
   cloneRepo,
   detectDefaultBranch,
+  EmptyRepositoryError,
   fetchRepo,
   getHead,
   git,
@@ -68,7 +69,7 @@ function isNetworkUrl(url: string): boolean {
 
 interface SyncResult {
   label: string;
-  status: "ok" | "partial" | "error" | "gone" | "frozen" | "skipped";
+  status: "ok" | "partial" | "error" | "gone" | "frozen" | "skipped" | "empty";
   messages: string[];
   releases: number;
   codeBytes: number;
@@ -541,6 +542,10 @@ async function syncOne(
           error: "本次运行已到时间预算，进度已保存，下次运行从断点继续",
         };
         log.warn("已到时间预算：代码备份未完成，进度已保存；下次运行会从断点继续");
+      } else if (err instanceof EmptyRepositoryError) {
+        // 空仓库不是错误：没有可备份的内容，重试也不会变
+        meta.code = { ...meta.code, status: "empty", lastSyncAt: now(), error: undefined };
+        log.info("远程仓库为空（没有任何分支或 tag），跳过代码备份");
       } else {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push({ at: now(), stage: "code", message: msg });
@@ -632,7 +637,9 @@ async function syncOne(
   result.releaseBytes = bytes.release;
   result.status =
     errors.length === 0
-      ? "ok"
+      ? meta.code.status === "empty"
+        ? "empty"
+        : "ok"
       : meta.code.status === "error" || meta.release.status === "error"
         ? "error"
         : "partial";
@@ -702,6 +709,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
         const r = await syncOne(cfg, gh, target);
         results[index] = r;
         if (r.status === "ok") log.ok("同步完成");
+        else if (r.status === "empty") log.info("空仓库（无分支/tag），跳过");
         else if (r.status === "gone") log.warn("已不可访问");
         else if (r.status === "frozen") log.info("已冻结，跳过");
         else if (r.status === "skipped") log.info("重复条目（仓库已改名），跳过");
@@ -729,8 +737,9 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
 
   log.section("汇总");
   const skippedCount = count("skipped");
+  const emptyCount = count("empty");
   log.info(
-    `项目：${done.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}${skippedCount > 0 ? ` / 跳过 ${skippedCount}` : ""}）`,
+    `项目：${done.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}${emptyCount > 0 ? ` / 空仓库 ${emptyCount}` : ""}${skippedCount > 0 ? ` / 跳过 ${skippedCount}` : ""}）`,
   );
   if (skippedCount > 0) log.info(`${skippedCount} 个条目因仓库改名与清单中的新条目重复而跳过，可从 repos.txt 删除旧行`);
   log.info(`release：${releaseCount} 个，代码 ${formatBytes(codeBytes)}，资产 ${formatBytes(releaseBytes)}`);

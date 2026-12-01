@@ -430,8 +430,9 @@ function fmtDur(ms) {
 }
 
 function chip(status) {
-  const cls = { ok: "ok", partial: "warn", error: "err", absent: "muted", none: "muted", skipped: "muted" }[status] || "muted";
-  return '<span class="chip ' + cls + '">' + esc(status) + "</span>";
+  const cls = { ok: "ok", partial: "warn", error: "err", absent: "muted", none: "muted", skipped: "muted", empty: "muted" }[status] || "muted";
+  const label = status === "empty" ? "空仓库" : status;
+  return '<span class="chip ' + cls + '">' + esc(label) + "</span>";
 }
 
 // ---------------------------------------------------------------- 列表
