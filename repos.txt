@@ -24,7 +24,7 @@ pastiijay/klbf-lab
 trojan-gfw/trojan
 Hut-hzf/ung220z-tool
 HapeLee/legado-with-MD3
-Luoyacheng/legado
+Luoyacheng/legado-E
 rimvoid/legado
 LegadoTeam/legado
 halfOfFlower/legado-
@@ -107,6 +107,7 @@ myokex/victory-amd
 halfwave50/victory-macos-halfwave50
 pablogonz12/scarlight
 pragyaangaur/victory-macos
-ubiquitarianism/leonida
+ProjectLeonida/mandy
 gookie-dev/g6shim
 mewiof/holy-interoperability
+boykopovar/AnyPS5
