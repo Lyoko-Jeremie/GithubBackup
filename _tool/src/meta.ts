@@ -3,10 +3,10 @@
  * meta.json 是唯一真相：脚本靠它判断项目是否已备份、上次同步到哪。
  */
 
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GhRepo } from "./github.ts";
-import { hostFromGitUrl, parseSource } from "./source.ts";
+import { hostFromGitUrl, parseSource, sourceKey } from "./source.ts";
 import type { FreezeFingerprint, ProjectMeta, Target } from "./types.ts";
 
 export const SCHEMA_VERSION = 1;
@@ -206,6 +206,39 @@ export function parseReposFile(file: string): Target[] {
     targets.push({ ...src, fromReposFile: true, fromScan: false });
   }
   return targets;
+}
+
+/**
+ * 把 repos.txt 中指向 oldKey 的条目行替换为 newLine（保持其余行与换行风格）。
+ * 同一仓库的重复行会一并去掉；找不到 oldKey 时返回 false、不改文件。
+ */
+export function replaceReposEntry(file: string, oldKey: string, newLine: string): boolean {
+  if (!existsSync(file)) return false;
+  const raw = readFileSync(file, "utf8");
+  const crlf = raw.includes("\r\n");
+  const lines = raw.split(/\r?\n/);
+  let replaced = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    const cleaned = line.replace(/#.*$/, "").trim();
+    const src = cleaned ? parseSource(cleaned) : null;
+    if (src && sourceKey(src) === oldKey) {
+      if (!replaced) {
+        out.push(newLine);
+        replaced = true;
+      }
+      continue; // 重复行直接丢弃
+    }
+    out.push(line);
+  }
+  if (!replaced) return false;
+  const text = out.join(crlf ? "\r\n" : "\n");
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, text, "utf8");
+  // Windows 上 rename 不能覆盖已存在文件，先删再改名
+  rmSync(file, { force: true });
+  renameSync(tmp, file);
+  return true;
 }
 
 /** 可单独冻结的同步阶段（"all" 表示整仓，见 types.ts 的 FreezeStage） */

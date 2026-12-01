@@ -37,6 +37,7 @@ import {
   metaPath,
   parseReposFile,
   readMeta,
+  replaceReposEntry,
   targetsFromScan,
   writeMetaAsync,
 } from "./meta.ts";
@@ -194,11 +195,18 @@ function formatBytes(n: number): string {
   return `${v.toFixed(i === 0 ? 0 : 1)}${units[i]}`;
 }
 
+// repos.txt 的写入串行化：并发 worker 同时遇到改名时避免互相覆盖
+let reposWriteChain: Promise<unknown> = Promise.resolve();
+function queueReposWrite<T>(fn: () => T | Promise<T>): Promise<T> {
+  const next = reposWriteChain.then(fn, fn);
+  reposWriteChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
 async function syncOne(
   cfg: Config,
   gh: GitHub,
   target: Target,
-  allKeys?: Set<string>,
 ): Promise<SyncResult> {
   const now = () => new Date().toISOString();
   const label = sourceLabel(target);
@@ -259,18 +267,41 @@ async function syncOne(
           const sameRepo =
             canonicalMeta.id.number !== null && canonicalMeta.id.number === repoInfo.id;
           if (renamed && sameRepo) {
-            const newKey = sourceKey({ host: "github.com", path: `${canonicalOwner}/${canonicalName}` });
-            // 清单里同时有新旧两条时，旧条目只是重复同步同一份新目录，直接跳过
-            if (allKeys?.has(newKey)) {
+            const newLabel = `${canonicalOwner}/${canonicalName}`;
+            const newKey = sourceKey({ host: "github.com", path: newLabel });
+            const reposTargets = parseReposFile(cfg.reposFile);
+            const hasNew = reposTargets.some((t) => sourceKey(t) === newKey);
+            const hasOld = reposTargets.some((t) => sourceKey(t) === sourceKey(target));
+            if (hasNew) {
               log.warn(
-                `仓库已改名为 ${canonicalOwner}/${canonicalName}，备份由 ${basename(canonical)} 目录继续；` +
-                  `本条目与清单中的新条目重复，本次跳过。建议从 repos.txt 删除旧行（旧目录 ${basename(projectDir)} 不会自动删除）`,
+                `仓库已改名为 ${newLabel}，备份由新条目 ${newLabel}（目录 ${basename(canonical)}）继续；` +
+                  `本条目与清单中的新条目重复，本次跳过。旧目录 ${basename(projectDir)} 不会自动删除`,
               );
-              return { ...result, status: "skipped", messages: ["仓库已改名，由新条目继续备份"] };
+              return {
+                ...result,
+                status: "skipped",
+                messages: [`仓库已改名，由 ${newLabel} 继续备份`],
+              };
+            }
+            // 清单里只有旧条目：把旧行同步改成新条目，避免下次继续用旧名字
+            if (hasOld && !cfg.dryRun) {
+              const updated = await queueReposWrite(() =>
+                replaceReposEntry(cfg.reposFile, sourceKey(target), newLabel),
+              );
+              if (updated) {
+                log.ok(`仓库已改名为 ${newLabel}，repos.txt 中的旧条目已同步更新为新条目`);
+              } else {
+                log.warn(`仓库已改名为 ${newLabel}，但 repos.txt 中未找到旧条目，请手动添加 ${newLabel}`);
+              }
+            } else if (hasOld) {
+              log.info(`[dry-run] 将把 repos.txt 中的旧条目更新为新条目 ${newLabel}`);
+            } else {
+              log.warn(
+                `仓库已改名为 ${newLabel}，但清单中没有该仓库条目；如需按新名字跟踪，请把 ${newLabel} 加入 repos.txt`,
+              );
             }
             log.warn(
-              `仓库已改名为 ${canonicalOwner}/${canonicalName}，本次同步写入 ${basename(canonical)} 目录；` +
-                `旧目录 ${basename(projectDir)} 不再更新，建议从 repos.txt 删除旧行`,
+              `本次同步写入 ${basename(canonical)} 目录；旧目录 ${basename(projectDir)} 不再更新，可确认后删除`,
             );
           }
           projectDir = canonical;
@@ -594,8 +625,6 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   const gh = new GitHub({ token: cfg.token, retries: cfg.retries });
   // 按目标下标预分配：并发完成顺序随机，汇总仍按原清单顺序输出
   const results: Array<SyncResult | null> = new Array(targets.length).fill(null);
-  // syncOne 用它判断“清单里是否还有改名后的新条目”
-  const allKeys = new Set(targets.map((t) => sourceKey(t)));
 
   await runPool(targets, cfg.concurrency, async (target, index) => {
     const label = sourceLabel(target);
@@ -604,7 +633,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
       log.section(label);
       if (target.kind === "git") log.info("非 GitHub 来源：只备份 git 仓库代码");
       try {
-        const r = await syncOne(cfg, gh, target, allKeys);
+        const r = await syncOne(cfg, gh, target);
         results[index] = r;
         if (r.status === "ok") log.ok("同步完成");
         else if (r.status === "gone") log.warn("已不可访问");
