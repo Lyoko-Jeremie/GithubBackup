@@ -4,7 +4,7 @@
  */
 
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { parseArgs, printHelp, type Config } from "./config.ts";
 import {
   BudgetExceededError,
@@ -66,7 +66,7 @@ function isNetworkUrl(url: string): boolean {
 
 interface SyncResult {
   label: string;
-  status: "ok" | "partial" | "error" | "gone" | "frozen";
+  status: "ok" | "partial" | "error" | "gone" | "frozen" | "skipped";
   messages: string[];
   releases: number;
   codeBytes: number;
@@ -194,7 +194,12 @@ function formatBytes(n: number): string {
   return `${v.toFixed(i === 0 ? 0 : 1)}${units[i]}`;
 }
 
-async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncResult> {
+async function syncOne(
+  cfg: Config,
+  gh: GitHub,
+  target: Target,
+  allKeys?: Set<string>,
+): Promise<SyncResult> {
   const now = () => new Date().toISOString();
   const label = sourceLabel(target);
   const result: SyncResult = {
@@ -233,20 +238,43 @@ async function syncOne(cfg: Config, gh: GitHub, target: Target): Promise<SyncRes
 
     // 用 API 返回的规范大小写修正目录名
     if (repoInfo) {
+      const canonicalOwner = repoInfo.owner.login;
+      const canonicalName = repoInfo.name;
       const canonical = join(
         cfg.rootDir,
         sourceFolderName({
           kind: "github",
           host: "github.com",
-          path: `${repoInfo.owner.login}/${repoInfo.name}`,
-          owner: repoInfo.owner.login,
-          repo: repoInfo.name,
+          path: `${canonicalOwner}/${canonicalName}`,
+          owner: canonicalOwner,
+          repo: canonicalName,
         }),
       );
+      const renamed =
+        canonicalOwner.toLowerCase() !== target.owner.toLowerCase() ||
+        canonicalName.toLowerCase() !== target.repo.toLowerCase();
       if (canonical !== projectDir) {
         if (existsSync(metaPath(canonical))) {
+          const canonicalMeta = readMeta(canonical)!;
+          const sameRepo =
+            canonicalMeta.id.number !== null && canonicalMeta.id.number === repoInfo.id;
+          if (renamed && sameRepo) {
+            const newKey = sourceKey({ host: "github.com", path: `${canonicalOwner}/${canonicalName}` });
+            // 清单里同时有新旧两条时，旧条目只是重复同步同一份新目录，直接跳过
+            if (allKeys?.has(newKey)) {
+              log.warn(
+                `仓库已改名为 ${canonicalOwner}/${canonicalName}，备份由 ${basename(canonical)} 目录继续；` +
+                  `本条目与清单中的新条目重复，本次跳过。建议从 repos.txt 删除旧行（旧目录 ${basename(projectDir)} 不会自动删除）`,
+              );
+              return { ...result, status: "skipped", messages: ["仓库已改名，由新条目继续备份"] };
+            }
+            log.warn(
+              `仓库已改名为 ${canonicalOwner}/${canonicalName}，本次同步写入 ${basename(canonical)} 目录；` +
+                `旧目录 ${basename(projectDir)} 不再更新，建议从 repos.txt 删除旧行`,
+            );
+          }
           projectDir = canonical;
-          meta = readMeta(projectDir);
+          meta = canonicalMeta;
         } else if (!meta) {
           projectDir = canonical;
         } else {
@@ -566,6 +594,8 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   const gh = new GitHub({ token: cfg.token, retries: cfg.retries });
   // 按目标下标预分配：并发完成顺序随机，汇总仍按原清单顺序输出
   const results: Array<SyncResult | null> = new Array(targets.length).fill(null);
+  // syncOne 用它判断“清单里是否还有改名后的新条目”
+  const allKeys = new Set(targets.map((t) => sourceKey(t)));
 
   await runPool(targets, cfg.concurrency, async (target, index) => {
     const label = sourceLabel(target);
@@ -574,11 +604,12 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
       log.section(label);
       if (target.kind === "git") log.info("非 GitHub 来源：只备份 git 仓库代码");
       try {
-        const r = await syncOne(cfg, gh, target);
+        const r = await syncOne(cfg, gh, target, allKeys);
         results[index] = r;
         if (r.status === "ok") log.ok("同步完成");
         else if (r.status === "gone") log.warn("已不可访问");
         else if (r.status === "frozen") log.info("已冻结，跳过");
+        else if (r.status === "skipped") log.info("重复条目（仓库已改名），跳过");
         else log.warn(`完成但有 ${r.messages.length} 个问题`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -602,7 +633,11 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   const releaseCount = done.reduce((s, r) => s + r.releases, 0);
 
   log.section("汇总");
-  log.info(`项目：${done.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}）`);
+  const skippedCount = count("skipped");
+  log.info(
+    `项目：${done.length} 个（ok ${count("ok")} / partial ${count("partial")} / error ${count("error")} / gone ${count("gone")}${skippedCount > 0 ? ` / 跳过 ${skippedCount}` : ""}）`,
+  );
+  if (skippedCount > 0) log.info(`${skippedCount} 个条目因仓库改名与清单中的新条目重复而跳过，可从 repos.txt 删除旧行`);
   log.info(`release：${releaseCount} 个，代码 ${formatBytes(codeBytes)}，资产 ${formatBytes(releaseBytes)}`);
   if (frozenTargets.length > 0) log.info(`另有 ${frozenTargets.length} 个已冻结项目被跳过（不访问远程）`);
   for (const r of done.filter((x) => x.messages.length > 0)) {
