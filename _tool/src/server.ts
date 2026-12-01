@@ -12,7 +12,7 @@
  * 用法：bun run src/server.ts [--no-open] [--port 39471]
  */
 
-import { existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { resolveToken } from "./config.ts";
 import { findProjectDirs, parseReposFile, readMeta } from "./meta.ts";
@@ -524,6 +524,99 @@ function saveReposText(text: string): { ok: true } | { ok: false; error: string 
   }
 }
 
+// ---------------------------------------------------------------- 添加仓库
+
+type AddStatus = "new" | "exists" | "backed" | "invalid";
+
+interface AddPreviewItem {
+  /** 用户原始输入行 */
+  input: string;
+  /** 写入 repos.txt 的规范行；invalid 时为 null */
+  line: string | null;
+  /** 显示名：GitHub 为 owner/repo，其他来源为 host/path */
+  name: string | null;
+  kind: SourceKind | null;
+  status: AddStatus;
+  error?: string;
+}
+
+interface AddPlan {
+  items: AddPreviewItem[];
+  /** 需要追加到 repos.txt 的行 */
+  newLines: string[];
+}
+
+/**
+ * 解析粘贴进「添加仓库」对话框的文本（一行一个链接），规划要写入清单的条目。
+ * 已有的清单条目、已备份的项目都不重复写；同一批里重复的只取第一个。
+ */
+function planAddRepos(text: string): AddPlan {
+  const listed = new Set(parseReposFile(REPOS_FILE).map((t) => sourceKey(t)));
+  const backed = new Set<string>();
+  for (const dir of findProjectDirs(ROOT_DIR)) {
+    try {
+      const meta = readMeta(dir);
+      if (meta) backed.add(sourceKey(meta.id));
+    } catch {
+      /* 损坏目录只影响「已备份」判断，不阻塞添加 */
+    }
+  }
+
+  const items: AddPreviewItem[] = [];
+  const newLines: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of text.split(/\r?\n/)) {
+    const input = raw.trim();
+    if (!input || input.startsWith("#")) continue;
+    const src = parseSource(input);
+    if (!src) {
+      items.push({
+        input,
+        line: null,
+        name: null,
+        kind: null,
+        status: "invalid",
+        error: "无法识别为 GitHub 项目或 git 地址",
+      });
+      continue;
+    }
+    const key = sourceKey(src);
+    const line = src.kind === "github" ? `${src.owner}/${src.repo}` : src.gitUrl;
+    if (!line) {
+      items.push({ input, line: null, name: null, kind: null, status: "invalid", error: "无法得到可用的 git 地址" });
+      continue;
+    }
+    const base = { input, line, name: sourceLabel(src), kind: src.kind };
+    if (seen.has(key) || listed.has(key)) {
+      items.push({ ...base, status: "exists" });
+      continue;
+    }
+    if (backed.has(key)) {
+      items.push({ ...base, status: "backed" });
+      continue;
+    }
+    seen.add(key);
+    newLines.push(line);
+    items.push({ ...base, status: "new" });
+  }
+
+  return { items, newLines };
+}
+
+/** 原子追加若干行到 repos.txt，沿用文件现有的换行风格 */
+function appendReposLines(lines: string[]): void {
+  const current = existsSync(REPOS_FILE) ? readFileSync(REPOS_FILE, "utf8") : "";
+  const eol = current.includes("\r\n") ? "\r\n" : "\n";
+  let text = current;
+  if (text && !text.endsWith("\n")) text += eol;
+  text += lines.join(eol) + eol;
+  const tmp = `${REPOS_FILE}.tmp`;
+  writeFileSync(tmp, text, "utf8");
+  rmSync(REPOS_FILE, { force: true });
+  renameSync(tmp, REPOS_FILE);
+}
+
 // ---------------------------------------------------------------- HTTP
 
 function json(data: unknown, status = 200): Response {
@@ -622,6 +715,29 @@ function handleRequest(req: Request): Response | Promise<Response> {
       })();
     }
     return json({ ok: false, error: "不支持的方法" }, 405);
+  }
+
+  if (path === "/api/repos/add") {
+    if (req.method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
+    return (async () => {
+      const body = (await req.json().catch(() => null)) as { text?: unknown; dryRun?: unknown } | null;
+      if (typeof body?.text !== "string") return json({ ok: false, error: "缺少 text 字段" }, 400);
+      const plan = planAddRepos(body.text);
+      // dryRun：对话框实时预览，只解析不落盘
+      if (body.dryRun === true) return json({ ok: true, dryRun: true, ...plan });
+      if (plan.newLines.length === 0) return json({ ok: true, added: [], ...plan });
+      try {
+        appendReposLines(plan.newLines);
+      } catch (err) {
+        return json(
+          { ok: false, error: `写入 repos.txt 失败：${err instanceof Error ? err.message : String(err)}` },
+          500,
+        );
+      }
+      // 同步任务启动时已读过清单，运行中添加的条目不会进当前这轮
+      const note = current?.running ? "当前任务已读取过清单，新条目下一轮生效" : "";
+      return json({ ok: true, added: plan.newLines, note, ...plan });
+    })();
   }
 
   if (path === "/api/open") {

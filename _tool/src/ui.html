@@ -172,6 +172,14 @@
   dialog .row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
   dialog .msg { font-size: 12px; color: var(--warn); }
   dialog .msg.err { color: var(--err); white-space: pre-wrap; }
+  dialog textarea.small { height: 20vh; min-height: 96px; }
+  #addPreview { margin-top: 10px; max-height: 26vh; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.65; }
+  #addPreview:empty { display: none; }
+  #addPreview div { white-space: pre-wrap; word-break: break-all; }
+  #addPreview .ok { color: var(--ok); }
+  #addPreview .dim { color: var(--dim); }
+  #addPreview .err { color: var(--err); }
+  #addPreview .name { color: var(--text); }
 
   @media (max-width: 1000px) {
     main { grid-template-columns: 1fr; grid-template-rows: minmax(240px, 1fr) minmax(220px, 1fr); }
@@ -192,6 +200,7 @@
   </div>
   <div class="spacer"></div>
   <div class="actions">
+    <button id="btnAdd">添加仓库</button>
     <button id="btnSync" class="primary">同步全部</button>
     <button id="btnSel" disabled>同步选中</button>
     <button id="btnNew">只同步新项目</button>
@@ -254,6 +263,20 @@
       <button id="reposSave" class="primary">保存</button>
       <button id="reposCancel">取消</button>
       <span class="msg" id="reposMsg"></span>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="addDlg">
+  <h3>添加要追踪的仓库</h3>
+  <div class="body">
+    <p class="hint">粘贴 GitHub 网页链接或任意 git 克隆地址，一行一个，可批量添加。GitHub 链接自动提取 <code>owner/repo</code>（<code>/tree/main</code>、<code>/issues</code> 等后缀会忽略），备份代码 + wiki + release；其他主机只备份 git 代码。添加后列表会显示为「待备份」，点「只同步新项目」开始备份。</p>
+    <textarea id="addText" class="small" spellcheck="false" placeholder="https://github.com/owner/repo&#10;https://github.com/owner/repo/tree/main&#10;https://git.tartarus.org/simon/putty.git&#10;git@github.com:owner/repo.git"></textarea>
+    <div id="addPreview"></div>
+    <div class="row">
+      <button id="addSave" class="primary" disabled>添加到清单</button>
+      <button id="addCancel">取消</button>
+      <span class="msg" id="addMsg"></span>
     </div>
   </div>
 </dialog>
@@ -661,9 +684,119 @@ async function saveRepos() {
   }
 }
 
+// ---------------------------------------------------------------- 添加仓库
+
+let addPlan = { items: [], newLines: [] };
+let addTimer = null;
+let addSeq = 0;
+
+function openAdd() {
+  $("addText").value = "";
+  $("addMsg").textContent = "";
+  $("addMsg").className = "msg";
+  $("addPreview").innerHTML = "";
+  $("addSave").disabled = true;
+  $("addSave").textContent = "添加到清单";
+  addPlan = { items: [], newLines: [] };
+  $("addDlg").showModal();
+  $("addText").focus();
+}
+
+function renderAddPreview(plan) {
+  addPlan = plan;
+  const items = plan.items || [];
+  $("addPreview").innerHTML = items.map((it) => {
+    if (it.status === "invalid") return '<div class="err">✗ 无法识别：' + esc(it.input) + "</div>";
+    const tag = it.kind === "github" ? "GitHub" : "git 代码";
+    if (it.status === "new") {
+      return '<div class="ok">✓ 将添加 <span class="name">' + esc(it.line) + "</span>　" + tag + "</div>";
+    }
+    if (it.status === "exists") {
+      return '<div class="dim">· 已在清单中：<span class="name">' + esc(it.name) + "</span></div>";
+    }
+    return '<div class="dim">· 已备份并继续追踪：<span class="name">' + esc(it.name) + "</span></div>";
+  }).join("");
+  const count = (plan.newLines || []).length;
+  $("addSave").disabled = count === 0;
+  $("addSave").textContent = count > 0 ? "添加到清单（" + count + "）" : "添加到清单";
+}
+
+async function refreshAddPreview() {
+  const text = $("addText").value;
+  if (!text.trim()) {
+    addPlan = { items: [], newLines: [] };
+    $("addPreview").innerHTML = "";
+    $("addSave").disabled = true;
+    $("addSave").textContent = "添加到清单";
+    return;
+  }
+  const seq = ++addSeq;
+  try {
+    const r = await fetch("/api/repos/add", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text, dryRun: true }),
+    });
+    const j = await r.json();
+    if (seq !== addSeq) return; // 输入已变化，丢弃过期结果
+    if (!j.ok) {
+      $("addPreview").innerHTML = '<div class="err">✗ ' + esc(j.error || "解析失败") + "</div>";
+      $("addSave").disabled = true;
+      return;
+    }
+    renderAddPreview(j);
+  } catch (err) {
+    if (seq !== addSeq) return;
+    $("addPreview").innerHTML = '<div class="err">✗ 预览失败：' + esc(err) + "</div>";
+  }
+}
+
+async function addRepos() {
+  const text = $("addText").value;
+  if (!text.trim()) return;
+  $("addSave").disabled = true;
+  $("addMsg").textContent = "添加中…";
+  $("addMsg").className = "msg";
+  try {
+    const r = await fetch("/api/repos/add", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      $("addMsg").textContent = j.error || "添加失败";
+      $("addMsg").className = "msg err";
+      $("addSave").disabled = (addPlan.newLines || []).length === 0;
+      return;
+    }
+    const added = j.added || [];
+    $("addMsg").textContent = added.length ? "已添加 " + added.length + " 个" : "没有新条目（都已在清单或已备份）";
+    $("addPreview").innerHTML = "";
+    $("addText").value = "";
+    if (added.length) {
+      appendLine("· 已加入清单：" + added.join("、"), "sys");
+      if (j.note) appendLine("· " + j.note, "sys");
+      appendLine("· 点「只同步新项目」开始备份这些仓库。", "sys");
+    }
+    loadProjects();
+    setTimeout(() => $("addDlg").close(), added.length ? 700 : 450);
+  } catch (err) {
+    $("addMsg").textContent = String(err);
+    $("addMsg").className = "msg err";
+  }
+}
+
 // ---------------------------------------------------------------- 事件绑定
 
 $("btnSync").onclick = () => run("sync");
+$("btnAdd").onclick = openAdd;
+$("addSave").onclick = addRepos;
+$("addCancel").onclick = () => $("addDlg").close();
+$("addText").addEventListener("input", () => {
+  clearTimeout(addTimer);
+  addTimer = setTimeout(refreshAddPreview, 200);
+});
 $("btnSel").onclick = () => run("sync", [...S.selected]);
 $("btnNew").onclick = () => run("new");
 $("btnVerify").onclick = () => run("verify");
