@@ -83,6 +83,21 @@
     "github.com/zettrox/ztrx": "GTA6",
     "github.com/boykopovar/anyps5": "GTA6",
     "github.com/projectleonida/mandy": "GTA6",
-    "github.com/luoyacheng/legado-e": "GTA6"
+    "github.com/luoyacheng/legado-e": "GTA6",
+    "github.com/astrbotdevs/astrbot": "QQBot",
+    "github.com/lss233/kirara-ai": "QQBot",
+    "github.com/mai-with-u/maibot": "QQBot",
+    "github.com/shuakami/qq-chat-exporter": "QQBot",
+    "github.com/lagrangedev/lagrange.core": "QQBot",
+    "github.com/lagrangedev/acidify": "QQBot",
+    "github.com/saltifydev/saltify": "QQBot",
+    "github.com/fraqjs/fraq": "QQBot",
+    "github.com/saltifydev/milky": "QQBot",
+    "github.com/shoucandanghehe/yogurt-docker": "QQBot",
+    "github.com/konatadev/konata.core": "QQBot",
+    "github.com/konatadev/kagami": "QQBot",
+    "github.com/tomyjan/snowluma": "QQBot",
+    "github.com/botuniverse/onebot-11": "QQBot",
+    "github.com/lagrangedev/lagrangev2": "QQBot"
   }
 }
