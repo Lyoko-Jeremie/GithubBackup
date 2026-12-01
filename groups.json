@@ -64,7 +64,6 @@
     "github.com/halfofflower/legado-": "GTA6",
     "github.com/hapelee/legado-with-md3": "GTA6",
     "github.com/legadoteam/legado": "GTA6",
-    "github.com/luoyacheng/legado": "GTA6",
     "github.com/rimvoid/legado": "GTA6",
     "github.com/gookie-dev/g6shim": "GTA6",
     "github.com/californiaalmonds/openscarlett": "GTA6",
@@ -80,9 +79,10 @@
     "github.com/mewiof/holy-interoperability": "GTA6",
     "github.com/opencommunityedition/openscarlett": "GTA6",
     "github.com/realblastex/flamingo": "GTA6",
-    "github.com/ubiquitarianism/leonida": "GTA6",
     "github.com/veria70/danziloader-cpp": "GTA6",
     "github.com/zettrox/ztrx": "GTA6",
-    "github.com/boykopovar/anyps5": "GTA6"
+    "github.com/boykopovar/anyps5": "GTA6",
+    "github.com/projectleonida/mandy": "GTA6",
+    "github.com/luoyacheng/legado-e": "GTA6"
   }
 }

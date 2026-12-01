@@ -129,6 +129,15 @@ export function defaultMeta(target: Target, info?: GhRepo): ProjectMeta {
 
 /** 用 API 返回刷新元信息（保留同步阶段记录） */
 export function applyRepoInfo(meta: ProjectMeta, info: GhRepo): void {
+  // GitHub 改名/转移后 API 返回的是当前名字。同一仓库（number 相同）跟随更新，
+  // 否则目录名与 url 已是新名、meta.id 却停在旧名，扫描时 sourceKey 对不上
+  // repos.txt 的新条目，界面会一直判成「待备份」。
+  const sameRepo = meta.id.number === null || meta.id.number === info.id;
+  if (sameRepo) {
+    meta.id.owner = info.owner.login;
+    meta.id.repo = info.name;
+    meta.id.path = `${info.owner.login}/${info.name}`;
+  }
   meta.id.number = info.id;
   meta.url.html = info.html_url;
   meta.url.git = info.clone_url;

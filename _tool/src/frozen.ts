@@ -88,6 +88,20 @@ export function writeFrozen(rootDir: string, frozen: FrozenFile): void {
   renameSync(tmp, file);
 }
 
+/** 项目改名后迁移冻结记录（新 key 已有记录时保留新记录，只清旧 key）。返回是否改动。 */
+export function moveFrozenKey(rootDir: string, fromKey: string, toKey: string): boolean {
+  const from = fromKey.trim().toLowerCase();
+  const to = toKey.trim().toLowerCase();
+  if (!from || !to || from === to) return false;
+  const frozen = loadFrozen(rootDir);
+  const entry = frozen.items[from];
+  if (!entry) return false;
+  if (!frozen.items[to]) frozen.items[to] = entry;
+  delete frozen.items[from];
+  writeFrozen(rootDir, frozen);
+  return true;
+}
+
 export function isFrozenKey(frozen: FrozenFile, key: string): boolean {
   return Boolean(frozen.items[key.toLowerCase()]);
 }

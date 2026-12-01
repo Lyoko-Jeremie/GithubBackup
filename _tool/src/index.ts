@@ -48,11 +48,12 @@ import {
   groupNames,
   groupOf,
   loadGroupsSafe,
+  moveAssignment,
   normalizeGroupName,
   UNGROUPED_LABEL,
   type GroupsFile,
 } from "./groups.ts";
-import { isFrozenKey, loadFrozenSafe, setFrozen } from "./frozen.ts";
+import { isFrozenKey, loadFrozenSafe, moveFrozenKey, setFrozen } from "./frozen.ts";
 import { parseSource, sourceFolderName, sourceKey, sourceLabel } from "./source.ts";
 import type { FreezeFingerprint, ProjectMeta, SyncError, Target } from "./types.ts";
 import { syncWiki } from "./wiki.ts";
@@ -203,6 +204,27 @@ function queueReposWrite<T>(fn: () => T | Promise<T>): Promise<T> {
   return next;
 }
 
+/**
+ * 仓库改名后把本机记录里的旧 key 迁到新 key：分组归属、待备份冻结名单。
+ * 两者都是「显示/调度用」的附属信息，迁移失败只告警，不影响同步本身。
+ */
+function migrateIdentityKeys(rootDir: string, fromKey: string, toKey: string): void {
+  try {
+    if (moveAssignment(rootDir, fromKey, toKey)) {
+      log.info(`分组归属已从 ${fromKey} 迁移到 ${toKey}`);
+    }
+  } catch (err) {
+    log.warn(`分组归属迁移失败（忽略）：${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
+    if (moveFrozenKey(rootDir, fromKey, toKey)) {
+      log.info(`冻结记录已从 ${fromKey} 迁移到 ${toKey}`);
+    }
+  } catch (err) {
+    log.warn(`冻结记录迁移失败（忽略）：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 async function syncOne(
   cfg: Config,
   gh: GitHub,
@@ -343,7 +365,17 @@ async function syncOne(
   }
 
   if (!meta) meta = defaultMeta(target, repoInfo ?? undefined);
-  if (repoInfo) applyRepoInfo(meta, repoInfo);
+  if (repoInfo) {
+    // GitHub 改名/转移后 API 返回当前名字：跟随更新 meta 身份，并把分组、
+    // 待备份冻结名单里的旧 key 一起迁到新 key（否则界面会一直显示「待备份」）
+    const beforeKey = sourceKey(meta.id);
+    applyRepoInfo(meta, repoInfo);
+    const afterKey = sourceKey(meta.id);
+    if (afterKey !== beforeKey) {
+      migrateIdentityKeys(cfg.rootDir, beforeKey, afterKey);
+      log.ok(`仓库已改名为 ${meta.id.owner}/${meta.id.repo}，分组与冻结名单已同步迁移`);
+    }
+  }
   // 非 GitHub 来源：没有平台 API，身份与 clone 地址以清单为准
   if (target.kind === "git") {
     meta.id.kind = "git";

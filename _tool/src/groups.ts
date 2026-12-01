@@ -145,6 +145,23 @@ export function assignGroup(rootDir: string, keys: string[], group: string | nul
   return changed;
 }
 
+/**
+ * 项目改名后把归属从旧 key 迁到新 key（新 key 已有归属时保留新归属，只清旧 key）。
+ * 返回是否改动。
+ */
+export function moveAssignment(rootDir: string, fromKey: string, toKey: string): boolean {
+  const from = fromKey.trim().toLowerCase();
+  const to = toKey.trim().toLowerCase();
+  if (!from || !to || from === to) return false;
+  const groups = loadGroups(rootDir);
+  const group = groups.assignments[from];
+  if (!group) return false;
+  if (!groups.assignments[to]) groups.assignments[to] = group;
+  delete groups.assignments[from];
+  writeGroups(rootDir, groups);
+  return true;
+}
+
 /** 重命名分组（与已有组同名时合并；仅大小写变化也生效）；返回影响的条目数 */
 export function renameGroup(rootDir: string, from: string, to: string): number {
   const groups = loadGroups(rootDir);
