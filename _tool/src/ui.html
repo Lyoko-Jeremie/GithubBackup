@@ -466,11 +466,11 @@ function rowHtml(p) {
   const readmeBtn = p.dir
     ? '<button class="sm" data-readme="' + esc(p.dir) + '" title="快速预览项目 README">README</button>'
     : "";
-  const freezeBtn = p.pending
-    ? ""
-    : frozen
-      ? '<button class="sm" data-thaw="' + esc(p.name) + '" title="恢复跟踪，下次同步继续更新">解冻</button>'
-      : '<button class="sm" data-freeze="' + esc(p.name) + '" title="冻结后不再追踪该仓库的更新（不删除备份）">冻结</button>';
+  const freezeBtn = frozen
+    ? '<button class="sm" data-thaw="' + esc(p.name) + '" title="恢复跟踪，下次同步继续更新">解冻</button>'
+    : '<button class="sm" data-freeze="' + esc(p.name) + '" title="'
+      + (p.pending ? "冻结后不会 clone 该仓库（仍保留在清单中）" : "冻结后不再追踪该仓库的更新（不删除备份）")
+      + '">冻结</button>';
 
   return '<tr class="' + (sel + run + (frozen ? " frozen" : "")).trim() + '" data-name="' + esc(p.name) + '">'
     + '<td><input type="checkbox" data-check="' + esc(p.name) + '"'
@@ -483,10 +483,10 @@ function rowHtml(p) {
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.release.status) + (p.release.count ? ' <span class="mono">' + p.release.count + "</span>" : "")) + "</td>"
     + '<td class="num">' + (p.pending ? "-" : fmtBytes(p.sizeBytes)) + "</td>"
     + '<td class="mono">' + (p.pending ? "从未" : fmtTime(p.lastSyncAt)) + "</td>"
-    + "<td>" + (p.pending
-      ? '<span class="chip muted">-</span>'
-      : frozen
-        ? '<span class="chip frozen" title="冻结于 ' + esc(fmtTime(p.frozen.at)) + (p.frozen.note ? " · 备注：" + esc(p.frozen.note) : "") + '">已冻结</span>'
+    + "<td>" + (frozen
+      ? '<span class="chip frozen" title="冻结于 ' + esc(fmtTime(p.frozen.at)) + (p.frozen.note ? " · 备注：" + esc(p.frozen.note) : "") + '">已冻结</span>'
+      : p.pending
+        ? '<span class="chip muted">-</span>'
         : '<span class="chip muted" title="sync 会继续跟踪该仓库的更新">跟踪中</span>') + "</td>"
     + "</tr>";
 }

@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { GROUPS_FILENAME } from "./groups.ts";
+import { FROZEN_FILENAME } from "./frozen.ts";
 import { registerSecret } from "./log.ts";
 import { loadNetSpeeds, loadSpeedHistory, parseRate, type NetSpeeds, type SpeedHistory } from "./netspeed.ts";
 
@@ -21,6 +22,8 @@ export interface Config {
   groups: string[];
   /** groups.json 的绝对路径 */
   groupsFile: string;
+  /** frozen.json 的绝对路径（清单里尚未备份项目的冻结名单） */
+  frozenFile: string;
   includeCode: boolean;
   includeWiki: boolean;
   includeRelease: boolean;
@@ -144,6 +147,7 @@ export function parseArgs(argv: string[]): Config {
     only: [],
     groups: [],
     groupsFile: "",
+    frozenFile: "",
     includeCode: true,
     includeWiki: true,
     includeRelease: true,
@@ -322,6 +326,9 @@ export function parseArgs(argv: string[]): Config {
   }
   if (explicitRepos) {
     cfg.reposFile = resolve(cfg.rootDir, explicitRepos);
+  } else if (explicitRoot) {
+    // --root 换根目录时，默认清单也跟着换到新根目录，避免仍读默认根目录的 repos.txt
+    cfg.reposFile = join(cfg.rootDir, "repos.txt");
   }
   cfg.netConfigFile = explicitNetConfig
     ? resolve(cfg.rootDir, explicitNetConfig)
@@ -329,6 +336,7 @@ export function parseArgs(argv: string[]): Config {
   cfg.netSpeeds = loadNetSpeeds(cfg.netConfigFile);
   cfg.speedHistoryFile = join(cfg.rootDir, "net-speed-history.json");
   cfg.groupsFile = join(cfg.rootDir, GROUPS_FILENAME);
+  cfg.frozenFile = join(cfg.rootDir, FROZEN_FILENAME);
   cfg.speedHistory = loadSpeedHistory(cfg.speedHistoryFile);
   cfg.token = resolveToken(explicitToken, cfg.rootDir);
   cfg.logDir = join(cfg.toolDir, "logs");

@@ -51,6 +51,7 @@ import {
   UNGROUPED_LABEL,
   type GroupsFile,
 } from "./groups.ts";
+import { isFrozenKey, loadFrozenSafe, setFrozen } from "./frozen.ts";
 import { parseSource, sourceFolderName, sourceKey, sourceLabel } from "./source.ts";
 import type { FreezeFingerprint, ProjectMeta, SyncError, Target } from "./types.ts";
 import { syncWiki } from "./wiki.ts";
@@ -525,6 +526,8 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   }
 
   // 冻结项目不进队列：不占并发、不消耗时间预算，也不会发出任何网络请求
+  const { frozen: frozenList, error: frozenError } = loadFrozenSafe(cfg.rootDir);
+  if (frozenError) log.warn(`待备份冻结名单读取失败，按空名单处理：${frozenError}`);
   const frozenTargets: Target[] = [];
   const activeTargets: Target[] = [];
   for (const t of targets) {
@@ -535,7 +538,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
     } catch {
       /* meta 损坏：交给 syncOne 统一报错，不在这里吞掉 */
     }
-    if (m && isFullyFrozen(m)) frozenTargets.push(t);
+    if ((m && isFullyFrozen(m)) || isFrozenKey(frozenList, sourceKey(t))) frozenTargets.push(t);
     else activeTargets.push(t);
   }
   if (frozenTargets.length > 0) {
@@ -619,6 +622,8 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
   );
   const { groups, error: groupsError } = loadGroupsSafe(cfg.rootDir);
   if (groupsError) log.warn(`分组配置读取失败，按未分组处理：${groupsError}`);
+  const { frozen, error: frozenError } = loadFrozenSafe(cfg.rootDir);
+  if (frozenError) log.warn(`待备份冻结名单读取失败，按空名单处理：${frozenError}`);
   const groupFilter = resolveGroupFilter(cfg, groups);
   if (onlyKeys.size === 0 && !groupFilter) {
     log.error(
@@ -630,6 +635,7 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
 
   const dirs = findProjectDirs(cfg.rootDir);
   const matched = new Set<string>();
+  const backedKeys = new Set<string>();
   let changed = 0;
   let failed = 0;
 
@@ -643,6 +649,7 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
       continue;
     }
     const key = sourceKey({ host: meta.id.host, path: meta.id.path });
+    backedKeys.add(key);
     const matchesOnly = onlyKeys.size === 0 || onlyKeys.has(key);
     const matchesGroup = !groupFilter || inGroupFilter(groupFilter, groups, key);
     if (!matchesOnly || !matchesGroup) continue;
@@ -650,16 +657,22 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
     const label = sourceLabel(meta.id);
 
     if (unfreeze) {
-      if (!meta.frozen) {
+      const listed = isFrozenKey(frozen, key);
+      if (!meta.frozen && !listed) {
         log.info(`${label} 未冻结，无需解冻`);
         continue;
       }
       if (cfg.dryRun) {
-        log.info(`[dry-run] 将解冻 ${label}（冻结于 ${meta.frozen.at}）`);
+        log.info(
+          `[dry-run] 将解冻 ${label}（${meta.frozen ? `冻结于 ${meta.frozen.at}` : "待备份冻结"}）`,
+        );
         continue;
       }
-      meta.frozen = null;
-      await writeMetaAsync(dir, meta);
+      if (meta.frozen) {
+        meta.frozen = null;
+        await writeMetaAsync(dir, meta);
+      }
+      if (listed) setFrozen(cfg.rootDir, key, null);
       log.ok(`${label} 已解冻，下次 sync 恢复更新`);
       changed++;
       continue;
@@ -667,6 +680,25 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
 
     if (meta.frozen) {
       log.info(`${label} 已于 ${meta.frozen.at} 冻结，跳过`);
+      continue;
+    }
+
+    // 待备份时冻结、后来手动备份出来的项目：把冻结状态转写进 meta，并清掉名单
+    if (isFrozenKey(frozen, key)) {
+      if (cfg.dryRun) {
+        log.info(`[dry-run] 将冻结 ${label}（从待备份名单转写 meta）`);
+        continue;
+      }
+      meta.frozen = {
+        at: frozen.items[key]?.at ?? new Date().toISOString(),
+        stages: ["all"],
+        note: cfg.freezeNote,
+        fingerprint: freezeFingerprint(meta),
+      };
+      await writeMetaAsync(dir, meta);
+      setFrozen(cfg.rootDir, key, null);
+      log.ok(`${label} 已冻结：sync 不再访问该仓库（备份与 verify 不受影响）`);
+      changed++;
       continue;
     }
     if (meta.code.status !== "ok" && !cfg.allowIncomplete) {
@@ -691,13 +723,51 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
     changed++;
   }
 
+  // 清单里尚未备份的条目：没有 meta.json，冻结状态记在 frozen.json
+  for (const t of parseReposFile(cfg.reposFile)) {
+    const key = sourceKey(t);
+    if (backedKeys.has(key)) continue;
+    const matchesOnly = onlyKeys.size === 0 || onlyKeys.has(key);
+    const matchesGroup = !groupFilter || inGroupFilter(groupFilter, groups, key);
+    if (!matchesOnly || !matchesGroup) continue;
+    matched.add(key);
+    const label = sourceLabel(t);
+
+    if (unfreeze) {
+      if (!isFrozenKey(frozen, key)) {
+        log.info(`${label} 未冻结，无需解冻`);
+        continue;
+      }
+      if (cfg.dryRun) {
+        log.info(`[dry-run] 将解冻待备份 ${label}`);
+        continue;
+      }
+      setFrozen(cfg.rootDir, key, null);
+      log.ok(`${label} 已解冻（待备份），下次 sync 会正常拉取`);
+      changed++;
+      continue;
+    }
+
+    if (isFrozenKey(frozen, key)) {
+      log.info(`${label} 已于 ${frozen.items[key]?.at ?? "-"} 冻结，跳过`);
+      continue;
+    }
+    if (cfg.dryRun) {
+      log.info(`[dry-run] 将冻结待备份 ${label}`);
+      continue;
+    }
+    setFrozen(cfg.rootDir, key, { at: new Date().toISOString(), note: cfg.freezeNote });
+    log.ok(`${label} 已冻结（待备份）：sync 不会 clone 该仓库`);
+    changed++;
+  }
+
   for (const key of onlyKeys) {
     if (matched.has(key)) continue;
-    log.warn(`${key}：未找到已备份项目（可能尚未备份）；只能冻结已备份的项目`);
+    log.warn(`${key}：未找到该项目（已备份目录与 repos.txt 中都没有）`);
     failed++;
   }
   if (onlyKeys.size === 0 && groupFilter && matched.size === 0) {
-    log.warn(`分组 ${cfg.groups.join("、")} 下没有匹配的已备份项目`);
+    log.warn(`分组 ${cfg.groups.join("、")} 下没有匹配的项目`);
     failed++;
   }
 

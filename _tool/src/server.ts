@@ -38,6 +38,7 @@ import {
   validateGroupName,
   type GroupsFile,
 } from "./groups.ts";
+import { loadFrozenSafe } from "./frozen.ts";
 import { findProjectDirs, parseReposFile, readMeta } from "./meta.ts";
 import { isInside } from "./paths.ts";
 import { parseSource, sourceKey, sourceLabel } from "./source.ts";
@@ -167,6 +168,7 @@ function listProjects(): {
   const rows: ProjectRow[] = [];
   const backed = new Set<string>();
   const { groups, error: groupsError } = loadGroupsSafe(ROOT_DIR);
+  const { frozen } = loadFrozenSafe(ROOT_DIR);
 
   for (const dir of findProjectDirs(ROOT_DIR)) {
     let meta: ProjectMeta | null = null;
@@ -196,7 +198,10 @@ function listProjects(): {
       continue;
     }
     backed.add(sourceKey(meta.id));
-    rows.push(rowFromMeta(dir, meta, groups));
+    const row = rowFromMeta(dir, meta, groups);
+    // 待备份时冻结、后来手动备份出来的项目：meta 里没有 frozen，名单里还有
+    if (!row.frozen) row.frozen = frozen.items[row.key] ?? null;
+    rows.push(row);
   }
 
   // repos.txt 里还没备份的条目：显示为「待备份」，方便一键补跑
@@ -218,7 +223,7 @@ function listProjects(): {
       host: t.host,
       pending: true,
       ...emptyStages(),
-      frozen: null,
+      frozen: frozen.items[key] ?? null,
       lastSyncAt: null,
       sizeBytes: 0,
       errors: [],

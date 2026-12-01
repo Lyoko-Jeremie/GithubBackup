@@ -140,10 +140,10 @@ bun run src/index.ts unfreeze --only junegunn/fzf
 ```
 
 - 冻结的项目在 `sync`（含界面上的「同步全部 / 同步选中」）里被直接过滤掉：不 `git fetch`、不调 GitHub API、不查 release，不消耗 token 限流，也不会因为远程 404/改名在日志里反复报错；
-- 备份目录、`refs/backup/` 保护的历史、release 资产全部原样保留；`verify` 仍然会校验它（冻结不是删除，只是不再更新）；
-- 状态写在 `meta.json` 的 `frozen` 字段（冻结时间、备注、可选阶段、当时指纹），不是独立文件，也不是删 `repos.txt` 的行——项目是靠扫描根目录发现的，删清单行不会让它消失；
-- `--only` 必填（或用 `--group` 指定一组），且只能冻结已备份完成的项目（`code.status = ok`）；未完成的项目默认拒绝，加 `--allow-incomplete` 才放行，避免把半截备份冻成「永远不补」；
-- `list` 中冻结项目带 `[冻结]` 标记；界面里是紫色「已冻结」标签，不能勾选，行右侧的按钮在「冻结 / 解冻」间切换（走与同步相同的单任务通道，不会与正在跑的任务并发写 `meta.json`）；
+- 已备份项目的状态写在 `meta.json` 的 `frozen` 字段（冻结时间、备注、可选阶段、当时指纹）；`repos.txt` 里尚未备份的「待备份」条目没有 meta，冻结状态写在根目录的 `frozen.json`（`{"version":1,"items":{"github.com/owner/repo":{"at":"…","note":null}}}`），sync 同样跳过、不会 clone；
+- 备份目录、`refs/backup/` 保护的历史、release 资产全部原样保留；`verify` 仍然会校验已备份的冻结项目（冻结不是删除，只是不再更新）；状态不是删 `repos.txt` 的行——项目靠扫描根目录发现，删清单行不会让它消失；
+- `--only` 必填（或用 `--group` 指定一组）；已备份项目要求 `code.status = ok`，未完成的项目默认拒绝，加 `--allow-incomplete` 才放行，避免把半截备份冻成「永远不补」；待备份条目可以直接冻结（本来就没有内容可冻）；
+- `list` 中冻结项目带 `[冻结]` 标记（待备份条目不在 `list` 里）；界面里是紫色「已冻结」标签，不能勾选，行右侧按钮在「冻结 / 解冻」间切换——待备份行同样有这两个按钮（走与同步相同的单任务通道，不会与正在跑的任务并发写 `meta.json`）；
 - 冻结时顺手记录指纹（HEAD、代码大小、release 数量与总大小）。之后 `verify` 若发现本地备份与指纹不一致，会提示「冻结后备份发生变化」——通常意味着有人手工改过备份目录。
 
 ## 分组（groups.json）
@@ -205,6 +205,7 @@ bun run src/index.ts freeze --group 旧项目 --reason "已归档"
 |---|---|
 | `<根>/repos.txt` | 输入清单 |
 | `<根>/groups.json` | 分组归属（不存在时全部视为未分组） |
+| `<根>/frozen.json` | 清单里尚未备份条目的冻结状态（已备份项目的冻结在各自 `meta.json`） |
 | `<根>/GH_TOKEN.txt` | token（已在 `.gitignore` 中忽略） |
 | `<根>/<owner>___<repo>/` | GitHub 项目的备份 |
 | `<根>/<host>___<path___...>/` | 非 GitHub 来源的备份（只有 code） |
