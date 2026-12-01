@@ -15,6 +15,18 @@
 import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { resolveToken } from "./config.ts";
+import {
+  assignGroup,
+  groupNames,
+  groupOf,
+  loadGroupsSafe,
+  normalizeGroupName,
+  removeGroup,
+  renameGroup,
+  UNGROUPED_LABEL,
+  validateGroupName,
+  type GroupsFile,
+} from "./groups.ts";
 import { findProjectDirs, parseReposFile, readMeta } from "./meta.ts";
 import { isInside } from "./paths.ts";
 import { parseSource, sourceKey, sourceLabel } from "./source.ts";
@@ -36,6 +48,10 @@ interface ProjectRow {
   folder: string;
   dir: string;
   name: string;
+  /** sourceKey（<host>/<path> 小写），分组等持久化映射用它 */
+  key: string;
+  /** 分组名；null=未分组 */
+  group: string | null;
   owner: string;
   repo: string;
   kind: SourceKind;
@@ -81,11 +97,14 @@ function metaSize(meta: ProjectMeta): number {
   return code + release;
 }
 
-function rowFromMeta(dir: string, meta: ProjectMeta): ProjectRow {
+function rowFromMeta(dir: string, meta: ProjectMeta, groups: GroupsFile): ProjectRow {
+  const key = sourceKey(meta.id);
   return {
     folder: basename(dir),
     dir,
     name: sourceLabel(meta.id),
+    key,
+    group: groupOf(groups, key),
     owner: meta.id.owner,
     repo: meta.id.repo,
     kind: meta.id.kind,
@@ -126,9 +145,17 @@ function rowFromMeta(dir: string, meta: ProjectMeta): ProjectRow {
   };
 }
 
-function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: boolean; reposFile: string } {
+function listProjects(): {
+  projects: ProjectRow[];
+  root: string;
+  tokenLoaded: boolean;
+  reposFile: string;
+  groups: string[];
+  groupsError: string | null;
+} {
   const rows: ProjectRow[] = [];
   const backed = new Set<string>();
+  const { groups, error: groupsError } = loadGroupsSafe(ROOT_DIR);
 
   for (const dir of findProjectDirs(ROOT_DIR)) {
     let meta: ProjectMeta | null = null;
@@ -142,6 +169,8 @@ function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: bo
         folder: basename(dir),
         dir,
         name: basename(dir),
+        key: `folder:${basename(dir)}`,
+        group: null,
         owner: "",
         repo: "",
         kind: "github",
@@ -156,7 +185,7 @@ function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: bo
       continue;
     }
     backed.add(sourceKey(meta.id));
-    rows.push(rowFromMeta(dir, meta));
+    rows.push(rowFromMeta(dir, meta, groups));
   }
 
   // repos.txt 里还没备份的条目：显示为「待备份」，方便一键补跑
@@ -170,6 +199,8 @@ function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: bo
       folder: "",
       dir: "",
       name: sourceLabel(t),
+      key,
+      group: groupOf(groups, key),
       owner: t.owner,
       repo: t.repo,
       kind: t.kind,
@@ -191,6 +222,8 @@ function listProjects(): { projects: ProjectRow[]; root: string; tokenLoaded: bo
     root: ROOT_DIR,
     tokenLoaded: TOKEN_LOADED,
     reposFile: REPOS_FILE,
+    groups: groupNames(groups),
+    groupsError: groupsError ?? null,
   };
 }
 
@@ -229,6 +262,7 @@ class RunState {
   readonly id: number;
   readonly cmd: string;
   readonly only: string[];
+  readonly groups: string[];
   readonly startedAt = Date.now();
   finishedAt: number | null = null;
   exitCode: number | null = null;
@@ -238,10 +272,11 @@ class RunState {
   readonly buffer: unknown[] = [];
   readonly subscribers = new Set<Subscriber>();
 
-  constructor(cmd: string, only: string[]) {
+  constructor(cmd: string, only: string[], groups: string[]) {
     this.id = ++runSeq;
     this.cmd = cmd;
     this.only = only;
+    this.groups = groups;
   }
 
   get running(): boolean {
@@ -352,9 +387,10 @@ class LineSink {
   }
 }
 
-function buildArgs(cmd: string, only: string[], opts: RunOptions): string[] {
+function buildArgs(cmd: string, only: string[], groups: string[], opts: RunOptions): string[] {
   const args = ["run", INDEX_TS, cmd];
   if (only.length > 0) args.push("--only", only.join(","));
+  if (groups.length > 0) args.push("--group", groups.join(","));
   // 冻结/解冻只改 meta：不需要阶段开关、哈希、深校验或强制接管
   const isFreeze = cmd === "freeze" || cmd === "unfreeze";
   if (!isFreeze) {
@@ -374,10 +410,10 @@ function buildArgs(cmd: string, only: string[], opts: RunOptions): string[] {
   return args;
 }
 
-function startRun(cmd: string, only: string[], opts: RunOptions): RunState {
-  const run = new RunState(cmd, only);
-  const args = buildArgs(cmd, only, opts);
-  run.emit({ type: "start", cmd, only, args: args.join(" ").split(INDEX_TS).join("src/index.ts") });
+function startRun(cmd: string, only: string[], groups: string[], opts: RunOptions): RunState {
+  const run = new RunState(cmd, only, groups);
+  const args = buildArgs(cmd, only, groups, opts);
+  run.emit({ type: "start", cmd, only, groups, args: args.join(" ").split(INDEX_TS).join("src/index.ts") });
 
   let proc: SpawnedProc;
   try {
@@ -533,6 +569,8 @@ interface AddPreviewItem {
   input: string;
   /** 写入 repos.txt 的规范行；invalid 时为 null */
   line: string | null;
+  /** 规范化 key（sourceKey）；invalid 时为 null */
+  key: string | null;
   /** 显示名：GitHub 为 owner/repo，其他来源为 host/path */
   name: string | null;
   kind: SourceKind | null;
@@ -574,6 +612,7 @@ function planAddRepos(text: string): AddPlan {
       items.push({
         input,
         line: null,
+        key: null,
         name: null,
         kind: null,
         status: "invalid",
@@ -584,10 +623,18 @@ function planAddRepos(text: string): AddPlan {
     const key = sourceKey(src);
     const line = src.kind === "github" ? `${src.owner}/${src.repo}` : src.gitUrl;
     if (!line) {
-      items.push({ input, line: null, name: null, kind: null, status: "invalid", error: "无法得到可用的 git 地址" });
+      items.push({
+        input,
+        line: null,
+        key,
+        name: null,
+        kind: null,
+        status: "invalid",
+        error: "无法得到可用的 git 地址",
+      });
       continue;
     }
-    const base = { input, line, name: sourceLabel(src), kind: src.kind };
+    const base = { input, line, key, name: sourceLabel(src), kind: src.kind };
     if (seen.has(key) || listed.has(key)) {
       items.push({ ...base, status: "exists" });
       continue;
@@ -626,7 +673,9 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOptions } | { error: string } {
+function parseRunQuery(
+  url: URL,
+): { cmd: string; only: string[]; groups: string[]; opts: RunOptions } | { error: string } {
   const cmd = url.searchParams.get("cmd") ?? "sync";
   if (!["sync", "new", "verify", "freeze", "unfreeze"].includes(cmd)) return { error: `未知命令：${cmd}` };
   const only = (url.searchParams.get("only") ?? "")
@@ -635,6 +684,14 @@ function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOption
     .filter(Boolean);
   for (const item of only) {
     if (!parseSource(item)) return { error: `--only 参数不合法：${item}` };
+  }
+  const groups = (url.searchParams.get("group") ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const group of groups) {
+    if (group === UNGROUPED_LABEL) continue;
+    if (!normalizeGroupName(group)) return { error: `--group 名称不合法：${group}` };
   }
   const flag = (key: string, fallback: boolean): boolean => {
     const v = url.searchParams.get(key);
@@ -652,7 +709,7 @@ function parseRunQuery(url: URL): { cmd: string; only: string[]; opts: RunOption
     force: flag("force", false),
     concurrency,
   };
-  return { cmd, only, opts };
+  return { cmd, only, groups, opts };
 }
 
 function handleRequest(req: Request): Response | Promise<Response> {
@@ -676,6 +733,7 @@ function handleRequest(req: Request): Response | Promise<Response> {
             id: current.id,
             cmd: current.cmd,
             only: current.only,
+            groups: current.groups,
             startedAt: new Date(current.startedAt).toISOString(),
             elapsedMs: Date.now() - current.startedAt,
           }
@@ -693,7 +751,7 @@ function handleRequest(req: Request): Response | Promise<Response> {
     if (current?.running) return json({ ok: false, error: "已有任务在运行，请等它结束或先点「停止」。" }, 409);
     const parsed = parseRunQuery(url);
     if ("error" in parsed) return json({ ok: false, error: parsed.error }, 400);
-    current = startRun(parsed.cmd, parsed.only, parsed.opts);
+    current = startRun(parsed.cmd, parsed.only, parsed.groups, parsed.opts);
     return runEventResponse(current);
   }
 
@@ -703,6 +761,58 @@ function handleRequest(req: Request): Response | Promise<Response> {
     current.stopped = true;
     current.proc?.kill();
     return json({ ok: true });
+  }
+
+  if (path === "/api/groups") {
+    if (req.method === "GET") {
+      const { groups, error } = loadGroupsSafe(ROOT_DIR);
+      return json({ ok: true, groups: groupNames(groups), assignments: groups.assignments, error });
+    }
+    if (req.method === "POST") {
+      return (async () => {
+        const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body || typeof body.op !== "string") return json({ ok: false, error: "缺少 op 字段" }, 400);
+        try {
+          let changed = 0;
+          if (body.op === "assign") {
+            const keys = Array.isArray(body.keys) ? body.keys.filter((k): k is string => typeof k === "string") : [];
+            if (keys.length === 0) return json({ ok: false, error: "缺少 keys" }, 400);
+            const raw = body.group;
+            let group: string | null = null;
+            if (typeof raw === "string" && raw.trim() !== "") {
+              const check = validateGroupName(raw);
+              if (!check.ok) return json({ ok: false, error: check.error }, 400);
+              group = check.name;
+            } else if (raw !== null && raw !== undefined && raw !== "") {
+              return json({ ok: false, error: "group 字段不合法" }, 400);
+            }
+            changed = assignGroup(ROOT_DIR, keys, group);
+          } else if (body.op === "rename") {
+            const from = typeof body.from === "string" ? body.from : "";
+            const to = typeof body.to === "string" ? body.to : "";
+            if (!from.trim() || !to.trim()) return json({ ok: false, error: "缺少 from/to" }, 400);
+            changed = renameGroup(ROOT_DIR, from, to);
+          } else if (body.op === "delete") {
+            const name = typeof body.name === "string" ? body.name : "";
+            if (!name.trim()) return json({ ok: false, error: "缺少 name" }, 400);
+            changed = removeGroup(ROOT_DIR, name);
+          } else {
+            return json({ ok: false, error: `未知操作：${body.op}` }, 400);
+          }
+          const next = loadGroupsSafe(ROOT_DIR);
+          return json({
+            ok: true,
+            changed,
+            groups: groupNames(next.groups),
+            assignments: next.groups.assignments,
+            error: next.error,
+          });
+        } catch (err) {
+          return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      })();
+    }
+    return json({ ok: false, error: "不支持的方法" }, 405);
   }
 
   if (path === "/api/repos") {
@@ -720,14 +830,31 @@ function handleRequest(req: Request): Response | Promise<Response> {
   if (path === "/api/repos/add") {
     if (req.method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
     return (async () => {
-      const body = (await req.json().catch(() => null)) as { text?: unknown; dryRun?: unknown } | null;
+      const body = (await req.json().catch(() => null)) as
+        | { text?: unknown; dryRun?: unknown; group?: unknown }
+        | null;
       if (typeof body?.text !== "string") return json({ ok: false, error: "缺少 text 字段" }, 400);
+      let group: string | null = null;
+      if (typeof body.group === "string" && body.group.trim() !== "") {
+        const check = validateGroupName(body.group);
+        if (!check.ok) return json({ ok: false, error: check.error }, 400);
+        group = check.name;
+      } else if (body.group !== undefined && body.group !== null && body.group !== "") {
+        return json({ ok: false, error: "group 字段不合法" }, 400);
+      }
       const plan = planAddRepos(body.text);
       // dryRun：对话框实时预览，只解析不落盘
       if (body.dryRun === true) return json({ ok: true, dryRun: true, ...plan });
       if (plan.newLines.length === 0) return json({ ok: true, added: [], ...plan });
       try {
         appendReposLines(plan.newLines);
+        // 新条目顺带归组；已有条目不会被这里改动
+        if (group) {
+          const keys = plan.items
+            .filter((item) => item.status === "new" && item.key)
+            .map((item) => item.key as string);
+          assignGroup(ROOT_DIR, keys, group);
+        }
       } catch (err) {
         return json(
           { ok: false, error: `写入 repos.txt 失败：${err instanceof Error ? err.message : String(err)}` },

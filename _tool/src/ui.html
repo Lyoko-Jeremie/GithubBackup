@@ -133,6 +133,24 @@
   .tag.src { color: #58a6ff; border-color: #1f4b7a; background: #12233a; }
   .tag.frozen { color: #a371f7; border-color: #4b3a6b; background: #1e1730; }
   tr.frozen td { color: var(--dim); }
+  tr.group td {
+    background: #12181f; border-bottom: 1px solid var(--line);
+    padding: 4px 8px; font-size: 12px;
+  }
+  tr.group:hover td { background: #12181f; }
+  tr.group b { color: var(--text); font-weight: 600; font-size: 13px; margin: 0 6px 0 2px; }
+  tr.group .gcount { color: var(--dim); margin-right: 8px; }
+  tr.group input[type="checkbox"] { vertical-align: 2px; margin-right: 8px; }
+  tr.group button { margin-right: 4px; }
+  select {
+    font: inherit; font-size: 13px; color: var(--text); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px;
+  }
+  dialog input[type="text"] {
+    flex: 1; background: #0b0f14; color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px;
+    font: inherit; font-size: 13px; padding: 6px 10px;
+  }
   .warnmark { color: var(--err); cursor: help; margin-left: 4px; }
 
   #log {
@@ -214,7 +232,9 @@
     <div class="bar">
       <b>项目</b>
       <span id="summary">加载中…</span>
+      <select id="groupFilter" title="按分组筛选列表；运行按钮也会只处理筛选出的组"></select>
       <div class="spacer"></div>
+      <button id="btnGroup" class="sm" disabled>设置分组</button>
       <button id="btnRefresh" class="sm">刷新</button>
       <button id="btnRepos" class="sm">编辑清单</button>
     </div>
@@ -272,6 +292,12 @@
   <div class="body">
     <p class="hint">粘贴 GitHub 网页链接或任意 git 克隆地址，一行一个，可批量添加。GitHub 链接自动提取 <code>owner/repo</code>（<code>/tree/main</code>、<code>/issues</code> 等后缀会忽略），备份代码 + wiki + release；其他主机只备份 git 代码。添加后列表会显示为「待备份」，点「只同步新项目」开始备份。</p>
     <textarea id="addText" class="small" spellcheck="false" placeholder="https://github.com/owner/repo&#10;https://github.com/owner/repo/tree/main&#10;https://git.tartarus.org/simon/putty.git&#10;git@github.com:owner/repo.git"></textarea>
+    <div class="row">
+      <label style="display:flex;align-items:center;gap:6px">加入分组
+        <input type="text" id="addGroup" list="groupNames" placeholder="留空 = 未分组" style="width:180px">
+      </label>
+      <span class="hint" style="margin:0">可新建或选择已有分组</span>
+    </div>
     <div id="addPreview"></div>
     <div class="row">
       <button id="addSave" class="primary" disabled>添加到清单</button>
@@ -281,17 +307,44 @@
   </div>
 </dialog>
 
+<datalist id="groupNames"></datalist>
+
+<dialog id="groupDlg" style="width:min(440px,92vw)">
+  <h3 id="groupTitle">设置分组</h3>
+  <div class="body">
+    <p class="hint" id="groupHint"></p>
+    <div class="row">
+      <input type="text" id="groupName" list="groupNames" placeholder="组名；留空 = 移出分组">
+      <button id="groupSave" class="primary">确定</button>
+      <button id="groupCancel">取消</button>
+    </div>
+    <span class="msg" id="groupMsg"></span>
+  </div>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 
 const S = {
   projects: [],
+  /** 服务端返回的全部组名（已排序） */
+  groups: [],
   selected: new Set(),
+  /** 折叠的组；未分组用 UNGROUPED_KEY */
+  folded: new Set(),
+  /** 当前筛选："" = 全部；组名；UNGROUPED_KEY */
+  groupFilter: "",
   running: false,
   /** 本次运行中出现过的项目（并发时不止一个） */
   activeNames: new Set(),
   root: "",
 };
+
+const UNGROUPED_LABEL = "未分组";
+/** 内部标记「未分组」的筛选 key；组名不允许叫「未分组」，可安全复用 */
+const UNGROUPED_KEY = UNGROUPED_LABEL;
+const groupKeyOf = (p) => p.group || UNGROUPED_KEY;
+const groupLabelOf = (key) => key;
 
 // ---------------------------------------------------------------- 工具函数
 
@@ -385,18 +438,79 @@ function rowHtml(p) {
     + "</tr>";
 }
 
+function filteredProjects() {
+  if (!S.groupFilter) return S.projects;
+  if (S.groupFilter === UNGROUPED_KEY) return S.projects.filter((p) => !p.group);
+  return S.projects.filter((p) => p.group === S.groupFilter);
+}
+
+function groupHeaderHtml(key, count, folded) {
+  const label = groupLabelOf(key);
+  const items = filteredProjects().filter((p) => groupKeyOf(p) === key && !p.frozen);
+  const allSel = items.length > 0 && items.every((p) => S.selected.has(p.name));
+  const isReal = key !== UNGROUPED_KEY;
+  return '<tr class="group" data-group="' + esc(key) + '"><td colspan="9">'
+    + '<button class="sm" data-fold="' + esc(key) + '" title="折叠/展开该组">' + (folded ? "▸" : "▾") + "</button>"
+    + "<b>" + esc(label) + "</b>"
+    + '<span class="gcount">' + count + " 个</span>"
+    + '<input type="checkbox" data-gcheck="' + esc(key) + '" title="选择本组全部（不含已冻结）"' + (allSel ? " checked" : "") + ">"
+    + (isReal ? '<button class="sm" data-rename="' + esc(key) + '">重命名</button>' : "")
+    + (isReal ? '<button class="sm danger" data-ungroup="' + esc(key) + '">删除组</button>' : "")
+    + "</td></tr>";
+}
+
 function renderTable() {
-  // 已冻结的项目排在最后（稳定排序，其余保持原有顺序）
-  const ordered = [...S.projects].sort((a, b) => (a.frozen ? 1 : 0) - (b.frozen ? 1 : 0));
-  $("rows").innerHTML = ordered.map(rowHtml).join("") || '<tr><td colspan="9" style="color:var(--dim)">暂无项目</td></tr>';
+  const list = filteredProjects();
+  const byGroup = new Map();
+  for (const p of list) {
+    const key = groupKeyOf(p);
+    if (!byGroup.has(key)) byGroup.set(key, []);
+    byGroup.get(key).push(p);
+  }
+  // 组顺序：服务端排序（名称），未分组固定最后；未知组按名称兜底
+  const order = new Map(S.groups.map((g, i) => [g, i]));
+  const keys = [...byGroup.keys()].sort((a, b) => {
+    if (a === UNGROUPED_KEY) return 1;
+    if (b === UNGROUPED_KEY) return -1;
+    const ia = order.has(a) ? order.get(a) : Number.MAX_SAFE_INTEGER;
+    const ib = order.has(b) ? order.get(b) : Number.MAX_SAFE_INTEGER;
+    if (ia !== ib) return ia - ib;
+    return a.localeCompare(b, "zh");
+  });
+  const parts = [];
+  if (keys.length === 0) parts.push('<tr><td colspan="9" style="color:var(--dim)">暂无项目</td></tr>');
+  for (const key of keys) {
+    const items = byGroup.get(key);
+    const folded = S.folded.has(key);
+    parts.push(groupHeaderHtml(key, items.length, folded));
+    if (folded) continue;
+    // 冻结项只在组内排最后，不会跳出自己的组
+    const ordered = [...items].sort((a, b) => (a.frozen ? 1 : 0) - (b.frozen ? 1 : 0));
+    parts.push(ordered.map(rowHtml).join(""));
+  }
+  $("rows").innerHTML = parts.join("");
+
   const backed = S.projects.filter((p) => !p.pending).length;
   const pending = S.projects.length - backed;
   const total = S.projects.reduce((s, p) => s + p.sizeBytes, 0);
-  $("summary").textContent = "共 " + S.projects.length + " 个（已备份 " + backed + (pending ? " / 待备份 " + pending : "") + "）";
+  const shown = list.length !== S.projects.length ? "，显示 " + list.length + " 个" : "";
+  $("summary").textContent = "共 " + S.projects.length + " 个（已备份 " + backed + (pending ? " / 待备份 " + pending : "") + "）" + shown;
   $("foot").textContent = "占用 " + fmtBytes(total) + "　根目录 " + S.root;
-  const selectable = S.projects.filter((p) => !p.frozen);
+  const selectable = list.filter((p) => !p.frozen);
   $("checkAll").checked = selectable.length > 0 && selectable.every((p) => S.selected.has(p.name));
   updateButtons();
+}
+
+function renderGroupFilter() {
+  const sel = $("groupFilter");
+  const kept = S.groupFilter;
+  const opts = ['<option value="">全部分组</option>'];
+  for (const g of S.groups) opts.push('<option value="' + esc(g) + '">' + esc(g) + "</option>");
+  opts.push('<option value="' + esc(UNGROUPED_KEY) + '">' + UNGROUPED_LABEL + "</option>");
+  sel.innerHTML = opts.join("");
+  const exists = kept === "" || kept === UNGROUPED_KEY || S.groups.includes(kept);
+  S.groupFilter = exists ? kept : "";
+  sel.value = S.groupFilter;
 }
 
 async function loadProjects() {
@@ -405,6 +519,9 @@ async function loadProjects() {
     const data = await r.json();
     S.projects = data.projects || [];
     S.root = data.root || "";
+    S.groups = data.groups || [];
+    if (data.groupsError) appendLine("⚠ 分组配置读取失败：" + data.groupsError, "warn");
+    renderGroupFilter();
     // 丢掉已经不存在的选中项；冻结项不可选中
     const names = new Set(S.projects.map((p) => p.name));
     for (const n of S.selected) if (!names.has(n)) S.selected.delete(n);
@@ -421,6 +538,7 @@ function updateButtons() {
   const has = S.selected.size > 0;
   $("btnSel").disabled = S.running || !has;
   $("btnSel").textContent = has ? "同步选中（" + S.selected.size + "）" : "同步选中";
+  $("btnGroup").disabled = S.running || !has;
   $("btnSync").disabled = S.running;
   $("btnNew").disabled = S.running;
   $("btnVerify").disabled = S.running;
@@ -588,12 +706,18 @@ const RUN_LABELS = {
   unfreeze: { running: "解冻中…", done: "解冻" },
 };
 
-async function run(cmd, only) {
+/** 当前分组筛选对应的 --group 参数；「未分组」是合法特殊值 */
+function currentGroupParam() {
+  return S.groupFilter ? [S.groupFilter] : [];
+}
+
+async function run(cmd, only, groups) {
   if (S.running) return;
   const opts = currentOptions();
   const labels = RUN_LABELS[cmd] || { running: "运行中…", done: "任务" };
   const q = new URLSearchParams({ cmd });
   if (only && only.length) q.set("only", only.join(","));
+  if (groups && groups.length) q.set("group", groups.join(","));
   q.set("code", opts.code ? "1" : "0");
   q.set("wiki", opts.wiki ? "1" : "0");
   q.set("release", opts.release ? "1" : "0");
@@ -684,6 +808,106 @@ async function saveRepos() {
   }
 }
 
+// ---------------------------------------------------------------- 分组
+
+let groupMode = "assign";
+let groupTarget = "";
+
+function fillGroupNames() {
+  $("groupNames").innerHTML = S.groups.map((g) => '<option value="' + esc(g) + '"></option>').join("");
+}
+
+function openGroupAssign() {
+  const picked = [...S.selected].map((n) => S.projects.find((p) => p.name === n)).filter(Boolean);
+  if (picked.length === 0) return;
+  groupMode = "assign";
+  groupTarget = "";
+  $("groupTitle").textContent = "设置分组";
+  $("groupHint").textContent = "将选中的 " + picked.length + " 个仓库移动到（输入新名称可新建）：";
+  const common = picked.every((p) => p.group === picked[0].group) ? picked[0].group || "" : "";
+  $("groupName").value = common;
+  $("groupMsg").textContent = "";
+  $("groupMsg").className = "msg";
+  fillGroupNames();
+  $("groupDlg").showModal();
+  $("groupName").focus();
+  $("groupName").select();
+}
+
+function openGroupRename(name) {
+  groupMode = "rename";
+  groupTarget = name;
+  $("groupTitle").textContent = "重命名分组";
+  $("groupHint").textContent = "把「" + name + "」重命名为（与已有组同名会合并）：";
+  $("groupName").value = name;
+  $("groupMsg").textContent = "";
+  $("groupMsg").className = "msg";
+  fillGroupNames();
+  $("groupDlg").showModal();
+  $("groupName").focus();
+  $("groupName").select();
+}
+
+async function saveGroup() {
+  const value = $("groupName").value.trim();
+  $("groupMsg").textContent = "保存中…";
+  $("groupMsg").className = "msg";
+  let body;
+  if (groupMode === "rename") {
+    if (!value) {
+      $("groupMsg").textContent = "组名不能为空";
+      $("groupMsg").className = "msg err";
+      return;
+    }
+    body = { op: "rename", from: groupTarget, to: value };
+  } else {
+    const keys = [...S.selected].map((n) => S.projects.find((p) => p.name === n)?.key).filter(Boolean);
+    if (keys.length === 0) return;
+    body = { op: "assign", keys, group: value || null };
+  }
+  try {
+    const r = await fetch("/api/groups", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      $("groupMsg").textContent = j.error || "保存失败";
+      $("groupMsg").className = "msg err";
+      return;
+    }
+    if (groupMode === "rename" && S.groupFilter === groupTarget) S.groupFilter = value;
+    $("groupDlg").close();
+    appendLine("· 分组已更新（" + (j.changed ?? 0) + " 项）", "sys");
+    await loadProjects();
+  } catch (err) {
+    $("groupMsg").textContent = String(err);
+    $("groupMsg").className = "msg err";
+  }
+}
+
+async function deleteGroup(name) {
+  if (!confirm("删除分组「" + name + "」？组内项目会退回「未分组」，备份文件不会被删除。")) return;
+  try {
+    const r = await fetch("/api/groups", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ op: "delete", name }),
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      appendLine("⚠ " + (j.error || "删除分组失败"), "warn");
+      return;
+    }
+    if (S.groupFilter === name) S.groupFilter = "";
+    appendLine("· 已删除分组「" + name + "」（" + (j.changed ?? 0) + " 个项目退回未分组）", "sys");
+    await loadProjects();
+  } catch (err) {
+    appendLine("⚠ 删除分组失败：" + err, "warn");
+  }
+}
+
 // ---------------------------------------------------------------- 添加仓库
 
 let addPlan = { items: [], newLines: [] };
@@ -692,12 +916,14 @@ let addSeq = 0;
 
 function openAdd() {
   $("addText").value = "";
+  $("addGroup").value = "";
   $("addMsg").textContent = "";
   $("addMsg").className = "msg";
   $("addPreview").innerHTML = "";
   $("addSave").disabled = true;
   $("addSave").textContent = "添加到清单";
   addPlan = { items: [], newLines: [] };
+  fillGroupNames();
   $("addDlg").showModal();
   $("addText").focus();
 }
@@ -761,7 +987,7 @@ async function addRepos() {
     const r = await fetch("/api/repos/add", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, group: $("addGroup").value.trim() || null }),
     });
     const j = await r.json();
     if (!j.ok) {
@@ -789,8 +1015,11 @@ async function addRepos() {
 
 // ---------------------------------------------------------------- 事件绑定
 
-$("btnSync").onclick = () => run("sync");
+$("btnSync").onclick = () => run("sync", null, currentGroupParam());
 $("btnAdd").onclick = openAdd;
+$("btnGroup").onclick = openGroupAssign;
+$("groupSave").onclick = saveGroup;
+$("groupCancel").onclick = () => $("groupDlg").close();
 $("addSave").onclick = addRepos;
 $("addCancel").onclick = () => $("addDlg").close();
 $("addText").addEventListener("input", () => {
@@ -798,8 +1027,9 @@ $("addText").addEventListener("input", () => {
   addTimer = setTimeout(refreshAddPreview, 200);
 });
 $("btnSel").onclick = () => run("sync", [...S.selected]);
-$("btnNew").onclick = () => run("new");
-$("btnVerify").onclick = () => run("verify");
+$("btnNew").onclick = () => run("new", null, currentGroupParam());
+$("btnVerify").onclick = () => run("verify", null, currentGroupParam());
+$("groupFilter").onchange = (e) => { S.groupFilter = e.target.value; renderTable(); };
 $("btnStop").onclick = stopRun;
 $("btnRefresh").onclick = loadProjects;
 $("btnRepos").onclick = openRepos;
@@ -809,11 +1039,38 @@ $("reposCancel").onclick = () => $("reposDlg").close();
 
 $("checkAll").onchange = (e) => {
   S.selected.clear();
-  if (e.target.checked) for (const p of S.projects) if (!p.frozen) S.selected.add(p.name);
+  if (e.target.checked) for (const p of filteredProjects()) if (!p.frozen) S.selected.add(p.name);
   renderTable();
 };
 
 $("rows").addEventListener("click", (e) => {
+  const fold = e.target.closest("[data-fold]");
+  if (fold) {
+    const key = fold.dataset.fold;
+    if (S.folded.has(key)) S.folded.delete(key); else S.folded.add(key);
+    renderTable();
+    return;
+  }
+  const gcheck = e.target.closest("input[data-gcheck]");
+  if (gcheck) {
+    const key = gcheck.dataset.gcheck;
+    for (const p of filteredProjects()) {
+      if (groupKeyOf(p) !== key || p.frozen) continue;
+      if (gcheck.checked) S.selected.add(p.name); else S.selected.delete(p.name);
+    }
+    renderTable();
+    return;
+  }
+  const rename = e.target.closest("[data-rename]");
+  if (rename) {
+    openGroupRename(rename.dataset.rename);
+    return;
+  }
+  const ungroup = e.target.closest("[data-ungroup]");
+  if (ungroup) {
+    deleteGroup(ungroup.dataset.ungroup);
+    return;
+  }
   const open = e.target.closest("[data-open]");
   if (open) {
     fetch("/api/open?path=" + encodeURIComponent(open.dataset.open)).then((r) => r.json()).then((j) => {
@@ -840,7 +1097,7 @@ $("rows").addEventListener("click", (e) => {
     const tr = check.closest("tr");
     if (tr) tr.classList.toggle("sel", check.checked);
     updateButtons();
-    const selectable = S.projects.filter((p) => !p.frozen);
+    const selectable = filteredProjects().filter((p) => !p.frozen);
     $("checkAll").checked = selectable.length > 0 && selectable.every((p) => S.selected.has(p.name));
     return;
   }

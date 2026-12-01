@@ -4,6 +4,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { GROUPS_FILENAME } from "./groups.ts";
 import { registerSecret } from "./log.ts";
 import { loadNetSpeeds, loadSpeedHistory, parseRate, type NetSpeeds, type SpeedHistory } from "./netspeed.ts";
 
@@ -16,6 +17,10 @@ export interface Config {
   command: Command;
   token: string | null;
   only: string[];
+  /** 只处理指定分组（可多个；"未分组" 表示未归组项目），与 --only 取交集 */
+  groups: string[];
+  /** groups.json 的绝对路径 */
+  groupsFile: string;
   includeCode: boolean;
   includeWiki: boolean;
   includeRelease: boolean;
@@ -137,6 +142,8 @@ export function parseArgs(argv: string[]): Config {
     command: "sync",
     token: null,
     only: [],
+    groups: [],
+    groupsFile: "",
     includeCode: true,
     includeWiki: true,
     includeRelease: true,
@@ -197,6 +204,12 @@ export function parseArgs(argv: string[]): Config {
         for (const item of next().split(",")) {
           const t = item.trim();
           if (t) cfg.only.push(t);
+        }
+        break;
+      case "--group":
+        for (const item of next().split(",")) {
+          const t = item.trim();
+          if (t) cfg.groups.push(t);
         }
         break;
       case "--token":
@@ -315,6 +328,7 @@ export function parseArgs(argv: string[]): Config {
     : join(cfg.rootDir, "net-speeds.json");
   cfg.netSpeeds = loadNetSpeeds(cfg.netConfigFile);
   cfg.speedHistoryFile = join(cfg.rootDir, "net-speed-history.json");
+  cfg.groupsFile = join(cfg.rootDir, GROUPS_FILENAME);
   cfg.speedHistory = loadSpeedHistory(cfg.speedHistoryFile);
   cfg.token = resolveToken(explicitToken, cfg.rootDir);
   cfg.logDir = join(cfg.toolDir, "logs");
@@ -348,6 +362,8 @@ export function printHelp(): void {
 选项：
   --repos <file>            项目清单，默认 <根>/repos.txt
   --only <target>           只处理指定项目：owner/repo 或 git URL，可重复或逗号分隔
+  --group <name>            只处理指定分组（可重复或逗号分隔）；"未分组" 表示未归组项目，
+                            与 --only 同时给出时取交集。分组配置见 <根>/groups.json
   --token <token>           直接指定 GitHub token（默认读 GH_TOKEN 环境变量 / GH_TOKEN.txt）
   --root <dir>              备份根目录，默认为 _tool 的上一级
   --no-code                 跳过代码仓库
@@ -389,6 +405,8 @@ export function printHelp(): void {
   bun run _tool/src/index.ts sync
   bun run _tool/src/index.ts new
   bun run _tool/src/index.ts sync --only yt-dlp/yt-dlp
+  bun run _tool/src/index.ts sync --group legado
+  bun run _tool/src/index.ts verify --group 未分组
   bun run _tool/src/index.ts sync --only git.tartarus.org/simon/putty
   bun run _tool/src/index.ts list
   bun run _tool/src/index.ts freeze --only yt-dlp/yt-dlp --reason "作者已弃坑"

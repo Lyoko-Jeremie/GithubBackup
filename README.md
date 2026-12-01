@@ -142,9 +142,26 @@ bun run src/index.ts unfreeze --only junegunn/fzf
 - 冻结的项目在 `sync`（含界面上的「同步全部 / 同步选中」）里被直接过滤掉：不 `git fetch`、不调 GitHub API、不查 release，不消耗 token 限流，也不会因为远程 404/改名在日志里反复报错；
 - 备份目录、`refs/backup/` 保护的历史、release 资产全部原样保留；`verify` 仍然会校验它（冻结不是删除，只是不再更新）；
 - 状态写在 `meta.json` 的 `frozen` 字段（冻结时间、备注、可选阶段、当时指纹），不是独立文件，也不是删 `repos.txt` 的行——项目是靠扫描根目录发现的，删清单行不会让它消失；
-- `--only` 必填，且只能冻结已备份完成的项目（`code.status = ok`）；未完成的项目默认拒绝，加 `--allow-incomplete` 才放行，避免把半截备份冻成「永远不补」；
+- `--only` 必填（或用 `--group` 指定一组），且只能冻结已备份完成的项目（`code.status = ok`）；未完成的项目默认拒绝，加 `--allow-incomplete` 才放行，避免把半截备份冻成「永远不补」；
 - `list` 中冻结项目带 `[冻结]` 标记；界面里是紫色「已冻结」标签，不能勾选，行右侧的按钮在「冻结 / 解冻」间切换（走与同步相同的单任务通道，不会与正在跑的任务并发写 `meta.json`）；
 - 冻结时顺手记录指纹（HEAD、代码大小、release 数量与总大小）。之后 `verify` 若发现本地备份与指纹不一致，会提示「冻结后备份发生变化」——通常意味着有人手工改过备份目录。
+
+## 分组（groups.json）
+
+项目多了以后，可以给仓库分组，界面和命令行都能按组查看 / 操作。分组只是「视图 + 目标过滤」，不参与备份状态：
+
+- 归属存在根目录的 `groups.json`：`{"version":1,"assignments":{"github.com/owner/repo":"组名"}}`。key 与 `--only` 的来源标识一致（`<host>/<path>` 小写）；不写 `meta.json`，所以批量改组不会和正在跑的 `sync` 抢临时文件，清单里还没备份的条目也能先归组；
+- 一个仓库同时只属于一个组；组名可随时改，改名等于移动成员；删除组只是让成员退回「未分组」，备份文件一律不动；
+- 组名不能为空、不能含逗号、不能超过 40 字符，也不能叫「未分组」（保留显示名）；组名比较不区分大小写，避免出现只差大小写的两个组；
+- 界面：项目表格按组显示（组头带数量、组内全选、折叠、重命名、删除组），右上角下拉可按组筛选，勾选后点「设置分组」批量移动，添加仓库时可直接选组；冻结项只在组内排最后，不会跳出组；
+- 命令行：`list` 按组输出；`sync` / `verify` / `freeze` / `unfreeze` 支持 `--group <名>[,<名>]`，与 `--only` 取交集；`--group 未分组` 表示只处理还没归组的项目。
+
+```bash
+bun run src/index.ts list                         # 按组列出
+bun run src/index.ts sync --group legado          # 只同步 legado 组
+bun run src/index.ts verify --group 未分组        # 只校验未分组项目
+bun run src/index.ts freeze --group 旧项目 --reason "已归档"
+```
 
 ## meta.json
 
@@ -187,6 +204,7 @@ bun run src/index.ts unfreeze --only junegunn/fzf
 | 路径 | 作用 |
 |---|---|
 | `<根>/repos.txt` | 输入清单 |
+| `<根>/groups.json` | 分组归属（不存在时全部视为未分组） |
 | `<根>/GH_TOKEN.txt` | token（已在 `.gitignore` 中忽略） |
 | `<根>/<owner>___<repo>/` | GitHub 项目的备份 |
 | `<根>/<host>___<path___...>/` | 非 GitHub 来源的备份（只有 code） |
@@ -199,6 +217,7 @@ bun run src/index.ts unfreeze --only junegunn/fzf
 bun run src/index.ts sync --help
 
 --only <target>          只处理指定项目：owner/repo 或 git URL（可重复/逗号分隔）
+--group <name>           只处理指定分组（可重复/逗号分隔；「未分组」表示未归组项目），与 --only 取交集
 --no-code / --no-wiki / --no-release / --no-lfs
 --with-prs               额外拉取 refs/pull/*（仅 GitHub，仓库可能暴涨，默认关）
 --time-budget <秒>       单次同步的时间预算，默认 0（不限）；到点保存进度退出，下次继续

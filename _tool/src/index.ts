@@ -42,6 +42,15 @@ import {
 } from "./meta.ts";
 import { sanitizeSegment } from "./paths.ts";
 import { syncReleases } from "./release.ts";
+import {
+  findGroupName,
+  groupNames,
+  groupOf,
+  loadGroupsSafe,
+  normalizeGroupName,
+  UNGROUPED_LABEL,
+  type GroupsFile,
+} from "./groups.ts";
 import { parseSource, sourceFolderName, sourceKey, sourceLabel } from "./source.ts";
 import type { FreezeFingerprint, ProjectMeta, SyncError, Target } from "./types.ts";
 import { syncWiki } from "./wiki.ts";
@@ -87,6 +96,40 @@ function parseOnlyArg(s: string): Target | null {
   return { ...src, fromReposFile: false, fromScan: false };
 }
 
+interface GroupFilter {
+  names: Set<string>;
+  /** 是否包含「未分组」项目 */
+  ungrouped: boolean;
+}
+
+/** 把 --group 解析成实际组名集合；null 表示不做分组过滤 */
+function resolveGroupFilter(cfg: Config, groups: GroupsFile): GroupFilter | null {
+  if (cfg.groups.length === 0) return null;
+  const names = new Set<string>();
+  let ungrouped = false;
+  for (const raw of cfg.groups) {
+    if (raw === UNGROUPED_LABEL) {
+      ungrouped = true;
+      continue;
+    }
+    const normalized = normalizeGroupName(raw);
+    if (!normalized) {
+      log.warn(`--group 组名不合法，已忽略：${raw}`);
+      continue;
+    }
+    const canonical = findGroupName(groups, normalized);
+    if (!canonical) log.warn(`--group 分组不存在：${raw}（不会匹配到项目）`);
+    names.add(canonical ?? normalized);
+  }
+  if (names.size === 0 && !ungrouped) return null;
+  return { names, ungrouped };
+}
+
+function inGroupFilter(filter: GroupFilter, groups: GroupsFile, key: string): boolean {
+  const group = groupOf(groups, key);
+  return group === null ? filter.ungrouped : filter.names.has(group);
+}
+
 function loadTargets(cfg: Config): Target[] {
   const map = new Map<string, Target>();
   const put = (t: Target): void => {
@@ -115,6 +158,16 @@ function loadTargets(cfg: Config): Target[] {
   }
 
   let list = [...map.values()];
+  if (cfg.groups.length > 0) {
+    const { groups, error } = loadGroupsSafe(cfg.rootDir);
+    if (error) log.warn(`分组配置读取失败，按未分组处理：${error}`);
+    const filter = resolveGroupFilter(cfg, groups);
+    if (filter) {
+      const before = list.length;
+      list = list.filter((t) => inGroupFilter(filter, groups, sourceKey(t)));
+      log.info(`分组过滤：${cfg.groups.join("、")} → ${list.length} 个项目（候选 ${before} 个）`);
+    }
+  }
   if (onlyKeys.size > 0) list = list.filter((t) => onlyKeys.has(sourceKey(t)));
   return list.sort((a, b) => sourceKey(a).localeCompare(sourceKey(b)));
 }
@@ -564,8 +617,13 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
   const onlyKeys = new Set(
     cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
   );
-  if (onlyKeys.size === 0) {
-    log.error(`请用 --only 指定要${unfreeze ? "解冻" : "冻结"}的项目（owner/repo 或 git URL，多个用逗号分隔）`);
+  const { groups, error: groupsError } = loadGroupsSafe(cfg.rootDir);
+  if (groupsError) log.warn(`分组配置读取失败，按未分组处理：${groupsError}`);
+  const groupFilter = resolveGroupFilter(cfg, groups);
+  if (onlyKeys.size === 0 && !groupFilter) {
+    log.error(
+      `请用 --only 或 --group 指定要${unfreeze ? "解冻" : "冻结"}的项目（owner/repo、git URL，或分组名）`,
+    );
     process.exitCode = 1;
     return;
   }
@@ -585,7 +643,9 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
       continue;
     }
     const key = sourceKey({ host: meta.id.host, path: meta.id.path });
-    if (!onlyKeys.has(key)) continue;
+    const matchesOnly = onlyKeys.size === 0 || onlyKeys.has(key);
+    const matchesGroup = !groupFilter || inGroupFilter(groupFilter, groups, key);
+    if (!matchesOnly || !matchesGroup) continue;
     matched.add(key);
     const label = sourceLabel(meta.id);
 
@@ -636,6 +696,10 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
     log.warn(`${key}：未找到已备份项目（可能尚未备份）；只能冻结已备份的项目`);
     failed++;
   }
+  if (onlyKeys.size === 0 && groupFilter && matched.size === 0) {
+    log.warn(`分组 ${cfg.groups.join("、")} 下没有匹配的已备份项目`);
+    failed++;
+  }
 
   log.section(unfreeze ? "解冻汇总" : "冻结汇总");
   log.info(`${unfreeze ? "解冻" : "冻结"} ${changed} 个${failed > 0 ? `，${failed} 个未处理` : ""}`);
@@ -653,7 +717,10 @@ async function cmdList(cfg: Config): Promise<void> {
     log.info("还没有任何已备份项目。");
     return;
   }
-  const rows: string[][] = [];
+  const { groups, error: groupsError } = loadGroupsSafe(cfg.rootDir);
+  if (groupsError) log.warn(`分组配置读取失败，按未分组显示：${groupsError}`);
+  const groupFilter = resolveGroupFilter(cfg, groups);
+  const buckets = new Map<string | null, string[][]>();
   let totalCode = 0;
   let totalRelease = 0;
   let frozenCount = 0;
@@ -661,20 +728,27 @@ async function cmdList(cfg: Config): Promise<void> {
     cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
   );
 
+  const push = (group: string | null, cells: string[]): void => {
+    if (!buckets.has(group)) buckets.set(group, []);
+    buckets.get(group)!.push(cells);
+  };
+
   for (const dir of dirs) {
     let meta: ProjectMeta;
     try {
       meta = readMeta(dir)!;
     } catch (err) {
-      rows.push([dir, "meta 损坏", String(err), "", "", "", ""]);
+      push(null, [dir, "meta 损坏", String(err), "", "", "", ""]);
       continue;
     }
-    if (onlyKeys.size > 0 && !onlyKeys.has(sourceKey({ host: meta.id.host, path: meta.id.path }))) continue;
+    const key = sourceKey({ host: meta.id.host, path: meta.id.path });
+    if (onlyKeys.size > 0 && !onlyKeys.has(key)) continue;
+    if (groupFilter && !inGroupFilter(groupFilter, groups, key)) continue;
     if (meta.frozen) frozenCount++;
     const bytes = computeBytes(meta);
     totalCode += bytes.code;
     totalRelease += bytes.release;
-    rows.push([
+    push(groupOf(groups, key), [
       sourceLabel(meta.id) + (meta.frozen ? " [冻结]" : ""),
       meta.id.kind === "github" ? "GitHub" : "git",
       meta.code.status === "ok" ? (meta.code.head ?? "-").slice(0, 8) : meta.code.status,
@@ -685,12 +759,23 @@ async function cmdList(cfg: Config): Promise<void> {
     ]);
   }
 
+  // 组顺序：配置里实际有行的组按名称排序，未分组固定最后
+  const ordered: Array<string | null> = groupNames(groups).filter((g) => buckets.has(g));
+  if (buckets.has(null)) ordered.push(null);
+
   const headers = ["项目", "来源", "code", "wiki", "release", "大小", "最后同步"];
-  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
+  const allRows = ordered.flatMap((g) => buckets.get(g)!);
+  const widths = headers.map((h, i) => Math.max(h.length, ...allRows.map((r) => (r[i] ?? "").length)));
   const line = (cells: string[]): string => cells.map((c, i) => c.padEnd(widths[i])).join("  ");
   console.log(line(headers));
   console.log(widths.map((w) => "-".repeat(w)).join("  "));
-  for (const row of rows) console.log(line(row));
+  // 没有分组且没按组筛选时保持原来的平铺输出；否则每组前加标题
+  const showGroupTitle = ordered.some((g) => g !== null) || cfg.groups.length > 0;
+  for (const group of ordered) {
+    const rows = buckets.get(group)!;
+    if (showGroupTitle) console.log(`\n[${group ?? UNGROUPED_LABEL}] ${rows.length} 个`);
+    for (const row of rows) console.log(line(row));
+  }
   console.log(`\n合计：代码 ${formatBytes(totalCode)}，release 资产 ${formatBytes(totalRelease)}${frozenCount > 0 ? `；已冻结 ${frozenCount} 个（sync 不再访问）` : ""}`);
 }
 
@@ -897,6 +982,9 @@ async function verifyRelease(
 
 async function cmdVerify(cfg: Config): Promise<void> {
   const dirs = findProjectDirs(cfg.rootDir);
+  const { groups, error: groupsError } = loadGroupsSafe(cfg.rootDir);
+  if (groupsError) log.warn(`分组配置读取失败，按未分组处理：${groupsError}`);
+  const groupFilter = resolveGroupFilter(cfg, groups);
   const onlyKeys = new Set(
     cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
   );
@@ -913,7 +1001,9 @@ async function cmdVerify(cfg: Config): Promise<void> {
       loadIssues.push(`${dir}: meta.json 无法读取：${String(err)}`);
       continue;
     }
-    if (onlyKeys.size > 0 && !onlyKeys.has(sourceKey({ host: meta.id.host, path: meta.id.path }))) continue;
+    const key = sourceKey({ host: meta.id.host, path: meta.id.path });
+    if (onlyKeys.size > 0 && !onlyKeys.has(key)) continue;
+    if (groupFilter && !inGroupFilter(groupFilter, groups, key)) continue;
     jobs.push({ dir, meta, name: sourceLabel(meta.id) });
   }
 
