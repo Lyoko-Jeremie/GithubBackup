@@ -51,6 +51,10 @@ export interface GhRepo {
   size: number;
   has_wiki: boolean;
   homepage: string | null;
+  /** public / private / internal（企业版） */
+  visibility?: string;
+  /** 仓库被禁用（通常无法 clone） */
+  disabled?: boolean;
 }
 
 export interface GhAsset {
@@ -79,6 +83,14 @@ export interface GhRelease {
   /** GitHub 自动生成的源码归档（zip / tar.gz） */
   zipball_url: string;
   tarball_url: string;
+}
+
+/** 组织/用户主页展开结果 */
+export interface GhOwnerRepos {
+  kind: "org" | "user";
+  repos: GhRepo[];
+  /** 达到分页上限，列表可能不完整 */
+  truncated: boolean;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -197,6 +209,52 @@ export class GitHub {
       if (batch.length < 100) break;
     }
     return all;
+  }
+
+  /**
+   * 列出组织/用户主页下的全部公开仓库。
+   * 先试 /orgs/{owner}，404 再回退 /users/{owner}（组织不是用户，反之亦然）。
+   * 分页到不满 100 条为止；达到 maxPages 时标记 truncated，由调用方提示。
+   */
+  async listOwnerPublicRepos(owner: string, maxPages = 50): Promise<GhOwnerRepos> {
+    const enc = encodeURIComponent(owner);
+    try {
+      const { repos, truncated } = await this.paginateRepos(
+        `/orgs/${enc}/repos?per_page=100&type=public&sort=full_name`,
+        maxPages,
+      );
+      return { kind: "org", repos, truncated };
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) throw err;
+    }
+
+    try {
+      const { repos, truncated } = await this.paginateRepos(
+        `/users/${enc}/repos?per_page=100&type=owner&sort=full_name`,
+        maxPages,
+      );
+      // 用户端点带 token 时可能混入私有仓库，这里再兜底过滤一次
+      return { kind: "user", repos: repos.filter((r) => r.private !== true), truncated };
+    } catch (err) {
+      if (err instanceof NotFoundError) {
+        throw new NotFoundError(`GitHub 上不存在公开的组织或用户：${owner}`);
+      }
+      throw err;
+    }
+  }
+
+  private async paginateRepos(
+    basePath: string,
+    maxPages: number,
+  ): Promise<{ repos: GhRepo[]; truncated: boolean }> {
+    const repos: GhRepo[] = [];
+    for (let page = 1; page <= maxPages; page++) {
+      const batch = await this.requestJson<GhRepo[]>(`${basePath}&page=${page}`);
+      if (!Array.isArray(batch) || batch.length === 0) return { repos, truncated: false };
+      repos.push(...batch);
+      if (batch.length < 100) return { repos, truncated: false };
+    }
+    return { repos, truncated: true };
   }
 }
 

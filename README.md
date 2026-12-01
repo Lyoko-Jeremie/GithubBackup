@@ -38,7 +38,7 @@ export GH_TOKEN=github_pat_xxx      # Windows PowerShell: $env:GH_TOKEN="github_
 
 无 token 也能备份公开仓库，但 GitHub API 限流只有 60 次/小时，release 多的项目会失败。
 
-2. 编辑 `repos.txt`，每行一个目标：GitHub 写 `owner/repo`（也支持完整 URL），其他 git 主机写任意 git URL（如 `https://git.tartarus.org/simon/putty.git`）；`#` 开头为注释。
+2. 编辑 `repos.txt`，每行一个目标：GitHub 写 `owner/repo`（也支持完整 URL），其他 git 主机写任意 git URL（如 `https://git.tartarus.org/simon/putty.git`）；`#` 开头为注释。界面的「添加仓库」还支持直接粘贴 GitHub 组织/用户主页（如 `https://github.com/AstrBotDevs`、`https://github.com/orgs/LagrangeDev` 或 `@LagrangeDev`），会自动展开成该账号下的全部公开仓库再写入清单。
 
 3. 运行：
 
@@ -71,6 +71,7 @@ Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`
 - 项目列表：来源（GitHub / git）、code / wiki / release 状态、占用大小、最后同步时间；有问题的项目带 ⚠，鼠标悬停看原因；
 - 按钮：添加仓库、同步全部、同步选中（先勾选项目）、只同步新项目、校验完整、停止；
 - 「添加仓库」弹出对话框，粘贴 GitHub 网页链接（含 `/tree/main` 等后缀也行）或任意 git 克隆地址（`https://`、`ssh://`、`git@host:path`），一行一个可批量；对话框里实时预览解析结果，只把新条目追加进 `repos.txt`，已列清单或已备份的自动跳过。添加后显示为「待备份」，点「只同步新项目」开始备份；
+- 组织/用户主页：同一对话框里可以粘贴 `https://github.com/<owner>`、`https://github.com/orgs/<owner>` 或 `@<owner>`，会分页拉取该账号的全部公开仓库（`/orgs/{owner}` 404 时自动回退 `/users/{owner}`），预览里按账号显示「共 N 个 / 新增 / 已在清单 / 已备份」，可勾选是否包含 fork 与已归档仓库；列表缓存 10 分钟，反复预览不会重复请求 API；
 - 阶段开关：代码 / wiki / release / LFS / 深度校验，对应命令行的 `--no-*` 与 `--deep`；
 - 并发：界面默认同时处理 8 个项目（对应 `--concurrency`，可在 1~8 之间改；命令行默认 2）。并发时日志每行带 `[项目]` 前缀，底部的 git 进度按项目分行显示；
 - 实时日志：直接看 git 输出与下载进度，运行期间每 3 秒刷新一次项目状态；

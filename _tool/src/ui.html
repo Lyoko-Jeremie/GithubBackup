@@ -335,13 +335,18 @@
 <dialog id="addDlg">
   <h3>添加要追踪的仓库</h3>
   <div class="body">
-    <p class="hint">粘贴 GitHub 网页链接或任意 git 克隆地址，一行一个，可批量添加。GitHub 链接自动提取 <code>owner/repo</code>（<code>/tree/main</code>、<code>/issues</code> 等后缀会忽略），备份代码 + wiki + release；其他主机只备份 git 代码。添加后列表会显示为「待备份」，点「只同步新项目」开始备份。</p>
-    <textarea id="addText" class="small" spellcheck="false" placeholder="https://github.com/owner/repo&#10;https://github.com/owner/repo/tree/main&#10;https://git.tartarus.org/simon/putty.git&#10;git@github.com:owner/repo.git"></textarea>
+    <p class="hint">粘贴 GitHub 网页链接或任意 git 克隆地址，一行一个，可批量添加。GitHub 链接自动提取 <code>owner/repo</code>（<code>/tree/main</code>、<code>/issues</code> 等后缀会忽略），备份代码 + wiki + release；其他主机只备份 git 代码。也可以直接粘贴组织/用户主页（如 <code>https://github.com/AstrBotDevs</code> 或 <code>https://github.com/orgs/AstrBotDevs</code>），会展开该账号下的全部公开仓库。添加后列表会显示为「待备份」，点「只同步新项目」开始备份。</p>
+    <textarea id="addText" class="small" spellcheck="false" placeholder="https://github.com/owner/repo&#10;https://github.com/owner/repo/tree/main&#10;https://github.com/AstrBotDevs&#10;https://github.com/orgs/LagrangeDev&#10;https://git.tartarus.org/simon/putty.git&#10;git@github.com:owner/repo.git"></textarea>
     <div class="row">
       <label style="display:flex;align-items:center;gap:6px">加入分组
         <input type="text" id="addGroup" list="groupNames" placeholder="留空 = 未分组" style="width:180px">
       </label>
       <span class="hint" style="margin:0">可新建或选择已有分组</span>
+    </div>
+    <div class="row" style="gap:14px;flex-wrap:wrap">
+      <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="addForks" checked> 展开时包含 fork</label>
+      <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="addArchived" checked> 包含已归档</label>
+      <span class="hint" style="margin:0">仅对组织/用户主页展开生效</span>
     </div>
     <div id="addPreview"></div>
     <div class="row">
@@ -1184,7 +1189,7 @@ function openAdd() {
   $("addPreview").innerHTML = "";
   $("addSave").disabled = true;
   $("addSave").textContent = "添加到清单";
-  addPlan = { items: [], newLines: [] };
+  addPlan = { items: [], newLines: [], owners: [] };
   fillGroupNames();
   $("addDlg").showModal();
   $("addText").focus();
@@ -1193,17 +1198,54 @@ function openAdd() {
 function renderAddPreview(plan) {
   addPlan = plan;
   const items = plan.items || [];
-  $("addPreview").innerHTML = items.map((it) => {
-    if (it.status === "invalid") return '<div class="err">✗ 无法识别：' + esc(it.input) + "</div>";
+  const owners = plan.owners || [];
+  const expanded = items.filter((it) => it.via);
+  const plain = items.filter((it) => !it.via);
+  const out = [];
+
+  // 组织/用户主页：先给一行汇总，再列出新增仓库明细（最多 30 条）
+  for (const o of owners) {
+    if (o.error) {
+      out.push('<div class="err">✗ 展开 <span class="name">' + esc(o.owner) + "</span> 失败：" + esc(o.error) + "</div>");
+      continue;
+    }
+    const kindLabel = o.kind === "user" ? "用户" : "组织";
+    let head = "✓ " + kindLabel + " " + o.owner + "：公开仓库 " + o.total + " 个（新增 " + o.added + "，已在清单 " + o.listed + "，已备份 " + o.backed;
+    if (o.skipped) head += "，已过滤 " + o.skipped;
+    head += "）";
+    if (o.truncated) head += "（已达分页上限，列表可能不完整）";
+    out.push('<div class="ok">' + esc(head) + "</div>");
+    if (o.total === 0) {
+      out.push('<div class="dim" style="padding-left:18px">· 该账号没有公开仓库</div>');
+      continue;
+    }
+    const rows = expanded.filter((it) => it.via === o.owner && it.status === "new");
+    for (const it of rows.slice(0, 30)) {
+      const flags = [];
+      if (it.fork) flags.push("fork");
+      if (it.archived) flags.push("已归档");
+      out.push('<div class="dim" style="padding-left:18px">· <span class="name">' + esc(it.line) + "</span>" + (flags.length ? "（" + flags.join("、") + "）" : "") + "</div>");
+    }
+    if (rows.length > 30) out.push('<div class="dim" style="padding-left:18px">… 还有 ' + (rows.length - 30) + " 个新增仓库未展开显示</div>");
+    if (o.matched === 0) out.push('<div class="dim" style="padding-left:18px">· 没有需要添加的仓库（都被过滤或已存在）</div>');
+  }
+
+  for (const it of plain) {
+    if (it.status === "invalid") {
+      out.push('<div class="err">✗ 无法识别：' + esc(it.input) + "</div>");
+      continue;
+    }
     const tag = it.kind === "github" ? "GitHub" : "git 代码";
     if (it.status === "new") {
-      return '<div class="ok">✓ 将添加 <span class="name">' + esc(it.line) + "</span>　" + tag + "</div>";
+      out.push('<div class="ok">✓ 将添加 <span class="name">' + esc(it.line) + "</span>　" + tag + "</div>");
+    } else if (it.status === "exists") {
+      out.push('<div class="dim">· 已在清单中：<span class="name">' + esc(it.name) + "</span></div>");
+    } else {
+      out.push('<div class="dim">· 已备份并继续追踪：<span class="name">' + esc(it.name) + "</span></div>");
     }
-    if (it.status === "exists") {
-      return '<div class="dim">· 已在清单中：<span class="name">' + esc(it.name) + "</span></div>";
-    }
-    return '<div class="dim">· 已备份并继续追踪：<span class="name">' + esc(it.name) + "</span></div>";
-  }).join("");
+  }
+
+  $("addPreview").innerHTML = out.join("");
   const count = (plan.newLines || []).length;
   $("addSave").disabled = count === 0;
   $("addSave").textContent = count > 0 ? "添加到清单（" + count + "）" : "添加到清单";
@@ -1212,23 +1254,37 @@ function renderAddPreview(plan) {
 async function refreshAddPreview() {
   const text = $("addText").value;
   if (!text.trim()) {
-    addPlan = { items: [], newLines: [] };
+    addPlan = { items: [], newLines: [], owners: [] };
     $("addPreview").innerHTML = "";
     $("addSave").disabled = true;
     $("addSave").textContent = "添加到清单";
     return;
   }
   const seq = ++addSeq;
+  // 组织/用户主页需要请求 GitHub API，先给个加载提示（普通链接解析很快）
+  const looksOwner = /(^|\n)\s*(?:@|org:|user:)[^\s]+|\bgithub\.com\/(?:orgs\/)?[A-Za-z0-9-]+\/?(?:\s|\?|$)/i.test(text);
+  $("addPreview").innerHTML = '<div class="dim">· ' + (looksOwner ? "正在获取组织/用户仓库…" : "解析中…") + "</div>";
   try {
     const r = await fetch("/api/repos/add", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, dryRun: true }),
+      body: JSON.stringify({
+        text,
+        dryRun: true,
+        includeForks: $("addForks").checked,
+        includeArchived: $("addArchived").checked,
+      }),
     });
     const j = await r.json();
     if (seq !== addSeq) return; // 输入已变化，丢弃过期结果
     if (!j.ok) {
       $("addPreview").innerHTML = '<div class="err">✗ ' + esc(j.error || "解析失败") + "</div>";
+      $("addSave").disabled = true;
+      return;
+    }
+    // 旧后端不认识组织展开（响应里没有 owners 字段）：提示重启，而不是显示成「无法识别」
+    if (!j.owners && looksOwner) {
+      $("addPreview").innerHTML = '<div class="err">✗ 当前服务端还是旧版本，组织展开需要重启 UI 后生效（关闭窗口后重新双击 ui.bat）。</div>';
       $("addSave").disabled = true;
       return;
     }
@@ -1249,7 +1305,12 @@ async function addRepos() {
     const r = await fetch("/api/repos/add", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text, group: $("addGroup").value.trim() || null }),
+      body: JSON.stringify({
+        text,
+        group: $("addGroup").value.trim() || null,
+        includeForks: $("addForks").checked,
+        includeArchived: $("addArchived").checked,
+      }),
     });
     const j = await r.json();
     if (!j.ok) {
@@ -1286,8 +1347,10 @@ $("addSave").onclick = addRepos;
 $("addCancel").onclick = () => $("addDlg").close();
 $("addText").addEventListener("input", () => {
   clearTimeout(addTimer);
-  addTimer = setTimeout(refreshAddPreview, 200);
+  addTimer = setTimeout(refreshAddPreview, 400);
 });
+$("addForks").addEventListener("change", refreshAddPreview);
+$("addArchived").addEventListener("change", refreshAddPreview);
 $("btnSel").onclick = () => run("sync", [...S.selected]);
 $("btnNew").onclick = () => run("new", null, currentGroupParam());
 $("btnVerify").onclick = () => run("verify", null, currentGroupParam());

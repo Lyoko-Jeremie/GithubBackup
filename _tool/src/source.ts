@@ -144,6 +144,129 @@ export function sourceLabel(ref: {
   return ref.kind === "github" ? `${ref.owner}/${ref.repo}` : `${ref.host}/${ref.path}`;
 }
 
+// ---------------------------------------------------------------------------
+// GitHub 组织/用户主页识别（「添加仓库」时批量展开该 owner 下的公开仓库）
+// ---------------------------------------------------------------------------
+
+export interface OwnerRef {
+  host: "github.com";
+  owner: string;
+}
+
+/** GitHub 用户名/组织名：字母数字与连字符，首尾不能是连字符，最长 39 */
+const OWNER_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+
+/** github.com 上不是组织/用户的保留路径（避免把功能页当成 owner 去请求 API） */
+const GITHUB_RESERVED = new Set([
+  "about",
+  "account",
+  "apps",
+  "codesearch",
+  "codespaces",
+  "collections",
+  "contact",
+  "customer-stories",
+  "dashboard",
+  "education",
+  "enterprise",
+  "explore",
+  "features",
+  "git-guides",
+  "issues",
+  "join",
+  "login",
+  "logout",
+  "marketplace",
+  "mobile",
+  "new",
+  "nonprofit",
+  "notifications",
+  "orgs",
+  "organizations",
+  "password_reset",
+  "pricing",
+  "pulls",
+  "readme",
+  "resources",
+  "search",
+  "security",
+  "session",
+  "settings",
+  "signin",
+  "signout",
+  "signup",
+  "site",
+  "sitemap",
+  "sponsors",
+  "team",
+  "topics",
+  "trending",
+  "users",
+  "favicon.ico",
+  "robots.txt",
+  "apple-touch-icon.png",
+]);
+
+function ownerName(raw: string): string | null {
+  const name = raw.trim();
+  if (!name || name.length > 39) return null;
+  if (!OWNER_NAME_RE.test(name)) return null;
+  if (GITHUB_RESERVED.has(name.toLowerCase())) return null;
+  return name;
+}
+
+/**
+ * 识别一行是否为 GitHub 组织/用户主页（而不是具体仓库），是则返回 owner。
+ *
+ * 支持：
+ * - https://github.com/<name>、https://github.com/<name>/?tab=repositories
+ * - https://github.com/orgs/<name>（以及 /repositories、/people 等后缀）
+ * - github.com/<name>（无协议）
+ * - @<name>、org:<name>（显式前缀，便于手输；单段裸名字不识别）
+ *
+ * 具体仓库（owner/repo 两段路径）一律返回 null，交给 parseSource 处理。
+ */
+export function parseOwnerRef(raw: string): OwnerRef | null {
+  const input = raw.trim();
+  if (!input) return null;
+
+  // 显式前缀：@owner / org:owner（避免把普通单词当成 owner 去请求 API）
+  const prefix = /^(?:@|org:|user:)([^/\s]+)$/i.exec(input);
+  if (prefix) {
+    const name = ownerName(prefix[1]);
+    return name ? { host: "github.com", owner: name } : null;
+  }
+
+  // 带协议：只认 github.com 主页路径
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input)) {
+    let u: URL;
+    try {
+      u = new URL(input);
+    } catch {
+      return null;
+    }
+    if (!isGithubHost(u.host)) return null;
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts[0]?.toLowerCase() === "orgs") {
+      const name = parts[1] ? ownerName(parts[1]) : null;
+      return name ? { host: "github.com", owner: name } : null;
+    }
+    if (parts.length === 1) {
+      const name = ownerName(parts[0]);
+      return name ? { host: "github.com", owner: name } : null;
+    }
+    return null; // 两段及以上是仓库或其他页面
+  }
+
+  // 无协议：github.com/<name>（两段且第一段是 GitHub 主机）
+  const parts = input.replace(/[?#].*$/, "").split("/").filter(Boolean);
+  if (parts.length === 2 && isGithubHost(parts[0])) {
+    const name = ownerName(parts[1]);
+    return name ? { host: "github.com", owner: name } : null;
+  }
+  return null;
+}
+
 /** 项目目录名；GitHub 保持原约定，其他来源带主机前缀 */
 export function sourceFolderName(ref: {
   kind: SourceKind;

@@ -39,9 +39,10 @@ import {
   type GroupsFile,
 } from "./groups.ts";
 import { loadFrozenSafe } from "./frozen.ts";
+import { GitHub, type GhRepo } from "./github.ts";
 import { findProjectDirs, parseReposFile, readMeta } from "./meta.ts";
 import { isInside } from "./paths.ts";
-import { parseSource, sourceKey, sourceLabel } from "./source.ts";
+import { parseOwnerRef, parseSource, sourceKey, sourceLabel, type SourceRef } from "./source.ts";
 import type { ProjectMeta, SourceKind, StageStatus } from "./types.ts";
 
 const TOOL_DIR = resolve(import.meta.dir, "..");
@@ -52,7 +53,8 @@ const REPOS_FILE = join(ROOT_DIR, "repos.txt");
 const HOST = "127.0.0.1";
 
 /** 启动时探测一次 token，避免每次列项目都去 spawn gh（gh auth token 有 5s 超时） */
-const TOKEN_LOADED = Boolean(resolveToken(null, ROOT_DIR));
+const TOKEN = resolveToken(null, ROOT_DIR);
+const TOKEN_LOADED = Boolean(TOKEN);
 
 // ---------------------------------------------------------------- 项目列表
 
@@ -576,6 +578,42 @@ function saveReposText(text: string): { ok: true } | { ok: false; error: string 
   }
 }
 
+// ---------------------------------------------------------------- 组织/用户仓库展开
+
+/** 组织仓库列表缓存：输入过程中会反复预览，避免每次都打 GitHub API */
+const OWNER_CACHE_TTL = 10 * 60 * 1000;
+/** 分页上限：100 条/页 × 50 页 = 5000 个仓库，超过时明确提示 */
+const OWNER_MAX_PAGES = 50;
+
+interface OwnerRepos {
+  kind: "org" | "user";
+  repos: GhRepo[];
+  truncated: boolean;
+}
+
+const ownerReposCache = new Map<string, { at: number; data: OwnerRepos }>();
+const ownerReposInflight = new Map<string, Promise<OwnerRepos>>();
+
+/** 失败不缓存，避免一次网络抖动导致十分钟内都看不到结果 */
+async function getOwnerRepos(owner: string): Promise<OwnerRepos> {
+  const key = owner.toLowerCase();
+  const hit = ownerReposCache.get(key);
+  if (hit && Date.now() - hit.at < OWNER_CACHE_TTL) return hit.data;
+
+  const pending = ownerReposInflight.get(key);
+  if (pending) return pending;
+
+  const task = (async () => {
+    const gh = new GitHub({ token: TOKEN, retries: 2 });
+    const data = await gh.listOwnerPublicRepos(owner, OWNER_MAX_PAGES);
+    ownerReposCache.set(key, { at: Date.now(), data });
+    return data;
+  })().finally(() => ownerReposInflight.delete(key));
+
+  ownerReposInflight.set(key, task);
+  return task;
+}
+
 // ---------------------------------------------------------------- 添加仓库
 
 type AddStatus = "new" | "exists" | "backed" | "invalid";
@@ -592,19 +630,54 @@ interface AddPreviewItem {
   kind: SourceKind | null;
   status: AddStatus;
   error?: string;
+  /** 由组织/用户主页展开而来时记录 owner（预览按它分组） */
+  via?: string | null;
+  /** 仓库是否 fork / 已归档（展开项才有） */
+  fork?: boolean;
+  archived?: boolean;
+}
+
+/** 组织/用户主页展开汇总，预览顶部按 owner 显示一行统计 */
+interface AddOwnerSummary {
+  input: string;
+  owner: string;
+  kind: "org" | "user" | null;
+  /** API 返回的公开仓库总数（过滤前） */
+  total: number;
+  /** 过滤后参与添加的仓库数 */
+  matched: number;
+  added: number;
+  listed: number;
+  backed: number;
+  /** 因私有/禁用/fork/归档被跳过的数量 */
+  skipped: number;
+  /** 达到分页上限，列表可能不完整 */
+  truncated: boolean;
+  error?: string;
 }
 
 interface AddPlan {
   items: AddPreviewItem[];
   /** 需要追加到 repos.txt 的行 */
   newLines: string[];
+  owners: AddOwnerSummary[];
+}
+
+interface AddPlanOptions {
+  /** 是否包含 fork 仓库（默认包含） */
+  includeForks?: boolean;
+  /** 是否包含已归档仓库（默认包含） */
+  includeArchived?: boolean;
 }
 
 /**
  * 解析粘贴进「添加仓库」对话框的文本（一行一个链接），规划要写入清单的条目。
  * 已有的清单条目、已备份的项目都不重复写；同一批里重复的只取第一个。
+ * 组织/用户主页会先展开成该 owner 下的全部公开仓库，再逐条去重。
  */
-function planAddRepos(text: string): AddPlan {
+async function planAddRepos(text: string, options: AddPlanOptions = {}): Promise<AddPlan> {
+  const includeForks = options.includeForks !== false;
+  const includeArchived = options.includeArchived !== false;
   const listed = new Set(parseReposFile(REPOS_FILE).map((t) => sourceKey(t)));
   const backed = new Set<string>();
   for (const dir of findProjectDirs(ROOT_DIR)) {
@@ -618,11 +691,87 @@ function planAddRepos(text: string): AddPlan {
 
   const items: AddPreviewItem[] = [];
   const newLines: string[] = [];
+  const owners: AddOwnerSummary[] = [];
   const seen = new Set<string>();
+
+  /** 把一个具体仓库加入预览；返回它的去重状态 */
+  const pushRepo = (line: string, src: SourceRef, extra: Partial<AddPreviewItem> = {}): AddStatus => {
+    const key = sourceKey(src);
+    const base = { input: line, line, key, name: sourceLabel(src), kind: src.kind, ...extra };
+    if (seen.has(key) || listed.has(key)) {
+      items.push({ ...base, status: "exists" });
+      return "exists";
+    }
+    if (backed.has(key)) {
+      items.push({ ...base, status: "backed" });
+      return "backed";
+    }
+    seen.add(key);
+    newLines.push(line);
+    items.push({ ...base, status: "new" });
+    return "new";
+  };
 
   for (const raw of text.split(/\r?\n/)) {
     const input = raw.trim();
     if (!input || input.startsWith("#")) continue;
+
+    // 组织/用户主页：展开成该 owner 的公开仓库
+    const ownerRef = parseOwnerRef(input);
+    if (ownerRef) {
+      const summary: AddOwnerSummary = {
+        input,
+        owner: ownerRef.owner,
+        kind: null,
+        total: 0,
+        matched: 0,
+        added: 0,
+        listed: 0,
+        backed: 0,
+        skipped: 0,
+        truncated: false,
+      };
+      try {
+        const data = await getOwnerRepos(ownerRef.owner);
+        summary.kind = data.kind;
+        summary.total = data.repos.length;
+        summary.truncated = data.truncated;
+        for (const repo of data.repos) {
+          if (repo.private || repo.disabled) {
+            summary.skipped++;
+            continue;
+          }
+          if (!includeForks && repo.fork) {
+            summary.skipped++;
+            continue;
+          }
+          if (!includeArchived && repo.archived) {
+            summary.skipped++;
+            continue;
+          }
+          // 用 API 返回的规范全名再走一次本地解析，保证写入 repos.txt 的行格式一致
+          const src = parseSource(repo.full_name);
+          if (!src) {
+            summary.skipped++;
+            continue;
+          }
+          summary.matched++;
+          const status = pushRepo(repo.full_name, src, {
+            via: ownerRef.owner,
+            fork: repo.fork,
+            archived: repo.archived,
+          });
+          if (status === "new") summary.added++;
+          else if (status === "exists") summary.listed++;
+          else summary.backed++;
+        }
+      } catch (err) {
+        summary.error = err instanceof Error ? err.message : String(err);
+      }
+      owners.push(summary);
+      continue;
+    }
+
     const src = parseSource(input);
     if (!src) {
       items.push({
@@ -632,7 +781,7 @@ function planAddRepos(text: string): AddPlan {
         name: null,
         kind: null,
         status: "invalid",
-        error: "无法识别为 GitHub 项目或 git 地址",
+        error: "无法识别为 GitHub 项目、组织/用户主页或 git 地址",
       });
       continue;
     }
@@ -650,21 +799,10 @@ function planAddRepos(text: string): AddPlan {
       });
       continue;
     }
-    const base = { input, line, key, name: sourceLabel(src), kind: src.kind };
-    if (seen.has(key) || listed.has(key)) {
-      items.push({ ...base, status: "exists" });
-      continue;
-    }
-    if (backed.has(key)) {
-      items.push({ ...base, status: "backed" });
-      continue;
-    }
-    seen.add(key);
-    newLines.push(line);
-    items.push({ ...base, status: "new" });
+    pushRepo(line, src);
   }
 
-  return { items, newLines };
+  return { items, newLines, owners };
 }
 
 /** 原子追加若干行到 repos.txt，沿用文件现有的换行风格 */
@@ -923,7 +1061,7 @@ function handleRequest(req: Request): Response | Promise<Response> {
     if (req.method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
     return (async () => {
       const body = (await req.json().catch(() => null)) as
-        | { text?: unknown; dryRun?: unknown; group?: unknown }
+        | { text?: unknown; dryRun?: unknown; group?: unknown; includeForks?: unknown; includeArchived?: unknown }
         | null;
       if (typeof body?.text !== "string") return json({ ok: false, error: "缺少 text 字段" }, 400);
       let group: string | null = null;
@@ -934,7 +1072,10 @@ function handleRequest(req: Request): Response | Promise<Response> {
       } else if (body.group !== undefined && body.group !== null && body.group !== "") {
         return json({ ok: false, error: "group 字段不合法" }, 400);
       }
-      const plan = planAddRepos(body.text);
+      const plan = await planAddRepos(body.text, {
+        includeForks: body.includeForks !== false,
+        includeArchived: body.includeArchived !== false,
+      });
       // dryRun：对话框实时预览，只解析不落盘
       if (body.dryRun === true) return json({ ok: true, dryRun: true, ...plan });
       if (plan.newLines.length === 0) return json({ ok: true, added: [], ...plan });
