@@ -12,7 +12,18 @@
  * 用法：bun run src/server.ts [--no-open] [--port 39471]
  */
 
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { resolveToken } from "./config.ts";
 import {
@@ -664,6 +675,82 @@ function appendReposLines(lines: string[]): void {
   renameSync(tmp, REPOS_FILE);
 }
 
+// ---------------------------------------------------------------- README 预览
+
+const README_MAX_BYTES = 256 * 1024;
+
+/** README 文件名排序：README.md 优先，其次其他 markdown/rst/txt/adoc */
+function readmeRank(name: string): number {
+  const lower = name.toLowerCase();
+  if (lower === "readme.md") return 0;
+  if (lower === "readme.markdown") return 1;
+  if (lower === "readme.rst") return 2;
+  if (lower === "readme.txt") return 3;
+  if (lower === "readme.adoc") return 4;
+  if (lower === "readme") return 5;
+  if (lower.endsWith(".md")) return 6;
+  if (lower.endsWith(".markdown")) return 7;
+  if (lower.endsWith(".rst")) return 8;
+  if (lower.endsWith(".txt")) return 9;
+  if (lower.endsWith(".adoc")) return 10;
+  return 11;
+}
+
+/** 在项目目录里找 README：优先 code/ 工作区，其次项目根目录；只认 README 类文件名 */
+function findReadme(dir: string): string | null {
+  for (const base of [join(dir, "code"), dir]) {
+    if (!existsSync(base)) continue;
+    try {
+      if (!statSync(base).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    let names: string[];
+    try {
+      names = readdirSync(base);
+    } catch {
+      continue;
+    }
+    const hits: Array<{ name: string; file: string }> = [];
+    for (const name of names) {
+      if (!/^readme([._-].*)?$/i.test(name)) continue;
+      const file = join(base, name);
+      try {
+        if (statSync(file).isFile()) hits.push({ name, file });
+      } catch {
+        /* 无权限/坏链接，跳过 */
+      }
+    }
+    if (hits.length === 0) continue;
+    hits.sort((a, b) => readmeRank(a.name) - readmeRank(b.name) || a.name.localeCompare(b.name));
+    return hits[0].file;
+  }
+  return null;
+}
+
+/** 只读文件开头一段，避免超大 README 把内存打满 */
+function readHead(file: string, maxBytes: number): { text: string; size: number; truncated: boolean } {
+  const size = statSync(file).size;
+  const len = Math.min(size, maxBytes);
+  const buf = Buffer.alloc(len);
+  const fd = openSync(file, "r");
+  try {
+    let off = 0;
+    while (off < len) {
+      const n = readSync(fd, buf, off, len - off, off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return {
+      text: buf.subarray(0, off).toString("utf8").replace(/^\uFEFF/, ""),
+      size,
+      truncated: size > maxBytes,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // ---------------------------------------------------------------- HTTP
 
 function json(data: unknown, status = 200): Response {
@@ -865,6 +952,29 @@ function handleRequest(req: Request): Response | Promise<Response> {
       const note = current?.running ? "当前任务已读取过清单，新条目下一轮生效" : "";
       return json({ ok: true, added: plan.newLines, note, ...plan });
     })();
+  }
+
+  if (path === "/api/readme") {
+    if (req.method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
+    const target = url.searchParams.get("path") ?? "";
+    if (!target) return json({ ok: false, error: "缺少 path" }, 400);
+    if (!isInside(ROOT_DIR, target)) return json({ ok: false, error: "只能读取备份根目录内的项目" }, 400);
+    if (!existsSync(target)) return json({ ok: false, error: "项目目录不存在" }, 404);
+    try {
+      if (!statSync(target).isDirectory()) return json({ ok: false, error: "不是目录" }, 400);
+    } catch {
+      return json({ ok: false, error: "无法访问项目目录" }, 400);
+    }
+    const file = findReadme(target);
+    if (!file) {
+      return json({ ok: false, error: "未找到 README（code/ 下没有 README.md / README.rst / README.txt 等）" }, 404);
+    }
+    try {
+      const { text, size, truncated } = readHead(file, README_MAX_BYTES);
+      return json({ ok: true, name: basename(file), size, truncated, text });
+    } catch (err) {
+      return json({ ok: false, error: `读取失败：${err instanceof Error ? err.message : String(err)}` }, 500);
+    }
   }
 
   if (path === "/api/open") {

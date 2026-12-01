@@ -191,6 +191,14 @@
   dialog .msg { font-size: 12px; color: var(--warn); }
   dialog .msg.err { color: var(--err); white-space: pre-wrap; }
   dialog textarea.small { height: 20vh; min-height: 96px; }
+  dialog#readmeDlg { width: min(920px, 94vw); }
+  #readmeMeta { margin-left: 8px; font-weight: 400; font-size: 12px; }
+  #readmeBody {
+    margin: 0; padding: 12px 16px; max-height: 68vh; overflow: auto;
+    background: #0b0f14; border-top: 1px solid var(--line);
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
+    white-space: pre-wrap; word-break: break-word; color: var(--text);
+  }
   #addPreview { margin-top: 10px; max-height: 26vh; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.65; }
   #addPreview:empty { display: none; }
   #addPreview div { white-space: pre-wrap; word-break: break-all; }
@@ -322,6 +330,11 @@
   </div>
 </dialog>
 
+<dialog id="readmeDlg">
+  <h3><span id="readmeTitle">README</span><span id="readmeMeta" class="hint"></span></h3>
+  <pre id="readmeBody">读取中…</pre>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 
@@ -413,6 +426,9 @@ function rowHtml(p) {
   const openBtn = p.dir
     ? '<button class="sm" data-open="' + esc(p.dir) + '" title="在资源管理器中打开">打开</button>'
     : "";
+  const readmeBtn = p.dir
+    ? '<button class="sm" data-readme="' + esc(p.dir) + '" title="快速预览项目 README">README</button>'
+    : "";
   const freezeBtn = p.pending
     ? ""
     : frozen
@@ -423,7 +439,7 @@ function rowHtml(p) {
     + '<td><input type="checkbox" data-check="' + esc(p.name) + '"'
     + (frozen ? " disabled" : (S.selected.has(p.name) ? " checked" : "")) + '></td>'
     + '<td class="name"><a href="#" data-check2="' + esc(p.name) + '" title="' + esc(p.name) + '">' + esc(p.name) + "</a>"
-    + errMark + tags.join("") + " " + openBtn + freezeBtn + "</td>"
+    + errMark + tags.join("") + " " + openBtn + readmeBtn + freezeBtn + "</td>"
     + "<td>" + (p.kind === "git" ? '<span class="chip muted">git</span>' : '<span class="chip muted">GitHub</span>') + "</td>"
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.code.status)) + "</td>"
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.wiki.status)) + "</td>"
@@ -908,6 +924,30 @@ async function deleteGroup(name) {
   }
 }
 
+// ---------------------------------------------------------------- README 预览
+
+async function openReadme(dir, name) {
+  const proj = S.projects.find((p) => p.dir === dir);
+  const title = proj ? proj.name : name || "README";
+  $("readmeTitle").textContent = title + " · README";
+  $("readmeMeta").textContent = "";
+  $("readmeBody").textContent = "读取中…";
+  $("readmeDlg").showModal();
+  try {
+    const r = await fetch("/api/readme?path=" + encodeURIComponent(dir));
+    const j = await r.json();
+    if (!j.ok) {
+      $("readmeBody").textContent = j.error || "读取失败";
+      return;
+    }
+    $("readmeTitle").textContent = title + " · " + j.name;
+    $("readmeMeta").textContent = fmtBytes(j.size) + (j.truncated ? " · 已截断（仅显示前 256KB）" : "");
+    $("readmeBody").textContent = j.text || "（空文件）";
+  } catch (err) {
+    $("readmeBody").textContent = "读取失败：" + err;
+  }
+}
+
 // ---------------------------------------------------------------- 添加仓库
 
 let addPlan = { items: [], newLines: [] };
@@ -1036,6 +1076,9 @@ $("btnRepos").onclick = openRepos;
 $("btnClear").onclick = () => { $("log").innerHTML = ""; clearProgress(); };
 $("reposSave").onclick = saveRepos;
 $("reposCancel").onclick = () => $("reposDlg").close();
+$("readmeDlg").addEventListener("click", (e) => {
+  if (e.target === $("readmeDlg")) $("readmeDlg").close();
+});
 
 $("checkAll").onchange = (e) => {
   S.selected.clear();
@@ -1069,6 +1112,11 @@ $("rows").addEventListener("click", (e) => {
   const ungroup = e.target.closest("[data-ungroup]");
   if (ungroup) {
     deleteGroup(ungroup.dataset.ungroup);
+    return;
+  }
+  const readme = e.target.closest("[data-readme]");
+  if (readme) {
+    openReadme(readme.dataset.readme);
     return;
   }
   const open = e.target.closest("[data-open]");
