@@ -443,7 +443,12 @@ async function syncOne(
         log.warn("代码备份尚未完成（弱网渐进式拉取进行中），submodule/LFS 本次跳过");
       } else {
         log.info("更新 submodule…");
-        const sub = await syncSubmodules(codeDir, gitToken);
+        // submodule 可能指向第三方主机：token 只发给父仓库所在主机（GitHub）
+        const sub = await syncSubmodules(
+          codeDir,
+          gitToken,
+          gitToken ? [`https://${target.host}/`] : undefined,
+        );
         const lfs = cfg.includeLfs
           ? await syncLfs(codeDir)
           : { used: false, status: "skipped" as const };

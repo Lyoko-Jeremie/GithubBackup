@@ -37,6 +37,8 @@ export class BudgetExceededError extends Error {
 interface GitOptions {
   cwd?: string;
   token?: string | null;
+  /** 只给这些 URL 前缀挂 token（子模块跨主机时用）；省略=所有请求都挂 */
+  tokenHosts?: string[];
   timeoutMs?: number;
   /** 是否把输出实时打印到控制台（clone/fetch 等长任务用） */
   progress?: boolean;
@@ -80,6 +82,22 @@ export function gitAuthEnv(token: string | null): Record<string, string> {
     GIT_CONFIG_KEY_0: "http.extraheader",
     GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}`,
   };
+}
+
+/**
+ * 只对指定 URL 前缀挂 Authorization 头（Git 支持 http.<url>.extraheader）。
+ * 子模块可能指向任意主机：把 GitHub token 发给 gitlab.freedesktop.org /
+ * chromium.googlesource.com 会被当成错误凭据（400/401），必须按主机限定。
+ */
+export function gitAuthEnvScoped(token: string | null, urlPrefixes: string[]): Record<string, string> {
+  if (!token || urlPrefixes.length === 0) return {};
+  const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+  const env: Record<string, string> = { GIT_CONFIG_COUNT: String(urlPrefixes.length) };
+  urlPrefixes.forEach((prefix, i) => {
+    env[`GIT_CONFIG_KEY_${i}`] = `http.${prefix}.extraheader`;
+    env[`GIT_CONFIG_VALUE_${i}`] = `Authorization: Basic ${basic}`;
+  });
+  return env;
 }
 
 /**
@@ -132,7 +150,9 @@ export async function git(args: string[], opts: GitOptions = {}): Promise<GitRes
       ...process.env,
       GIT_TERMINAL_PROMPT: "0",
       GIT_OPTIONAL_LOCKS: "0",
-      ...gitAuthEnv(opts.token ?? null),
+      ...(opts.tokenHosts && opts.tokenHosts.length > 0
+        ? gitAuthEnvScoped(opts.token ?? null, opts.tokenHosts)
+        : gitAuthEnv(opts.token ?? null)),
     },
   });
 
@@ -663,8 +683,9 @@ function remoteNameFor(ref: string): { known: boolean; name: string | null } {
 async function listRemoteRefs(
   repoDir: string,
   token: string | null,
+  tokenHosts?: string[],
 ): Promise<Map<string, string> | null> {
-  const r = await git(["ls-remote", "origin"], { cwd: repoDir, token });
+  const r = await git(["ls-remote", "origin"], { cwd: repoDir, token, tokenHosts });
   if (r.code !== 0) return null;
   const map = new Map<string, string>();
   for (const line of r.stdout.split(/\r?\n/)) {
@@ -724,8 +745,9 @@ export async function prePinRefs(
   repoDir: string,
   stamp: string,
   token: string | null,
+  tokenHosts?: string[],
 ): Promise<PrePinResult | null> {
-  const remote = await listRemoteRefs(repoDir, token);
+  const remote = await listRemoteRefs(repoDir, token, tokenHosts);
   if (!remote) return null;
   const before = await snapshotRefs(repoDir);
   const pinnedRefs: string[] = [];
@@ -1003,13 +1025,17 @@ async function listSubmodulePaths(repoDir: string): Promise<string[]> {
     .filter(Boolean);
 }
 
-export async function syncSubmodules(repoDir: string, token: string | null): Promise<SubmoduleRecord> {
+export async function syncSubmodules(
+  repoDir: string,
+  token: string | null,
+  tokenHosts?: string[],
+): Promise<SubmoduleRecord> {
   if (!existsSync(join(repoDir, ".gitmodules"))) {
     return { status: "none", count: 0, failed: [], lastSyncAt: new Date().toISOString() };
   }
   const paths = await listSubmodulePaths(repoDir);
 
-  await git(["submodule", "sync", "--recursive"], { cwd: repoDir, token });
+  await git(["submodule", "sync", "--recursive"], { cwd: repoDir, token, tokenHosts });
 
   // submodule update 会 fetch 并强制移动子模块的 origin/*，这些引用不经过 fetchRepo。
   // 若不提前 pin，子模块远程被删/回退时旧提交会失去引用（只能靠 reflog 兜底）。
@@ -1019,7 +1045,7 @@ export async function syncSubmodules(repoDir: string, token: string | null): Pro
     const subDir = join(repoDir, rel);
     if (!existsSync(join(subDir, ".git"))) continue;
     try {
-      const pre = await prePinRefs(subDir, stamp, token);
+      const pre = await prePinRefs(subDir, stamp, token, tokenHosts);
       if (pre) pinnedSubs += pre.pinned;
     } catch (err) {
       log.debug(`子模块 ${rel} 提前保护失败（忽略）：${err instanceof Error ? err.message : String(err)}`);
@@ -1027,9 +1053,11 @@ export async function syncSubmodules(repoDir: string, token: string | null): Pro
   }
   if (pinnedSubs > 0) log.info(`子模块已提前保留 ${pinnedSubs} 个旧引用到各自 refs/backup/`);
 
+  // token 只发给 GitHub：子模块常指向 gitlab.freedesktop.org / chromium.googlesource.com
+  // 等第三方主机，全局 header 会被它们当成错误凭据（400/401）直接拒绝
   const update = await git(
     ["submodule", "update", "--init", "--recursive", "--progress"],
-    { cwd: repoDir, token, progress: true },
+    { cwd: repoDir, token, tokenHosts, progress: true },
   );
 
   if (update.code === 0) {
@@ -1062,15 +1090,33 @@ export interface LfsResult {
   error?: string;
 }
 
-export async function syncLfs(repoDir: string): Promise<LfsResult> {
-  const ls = await git(["lfs", "ls-files", "--all"], { cwd: repoDir });
-  if (ls.code !== 0) {
-    return { used: false, status: "skipped", error: "git-lfs 不可用或仓库不受支持" };
-  }
-  const files = ls.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (files.length === 0) return { used: false, status: "none" };
+/**
+ * `git lfs ls-files --all` 的探测超时。
+ * 部分大仓库（如 AnyPS5，partial clone + 上千文件）上该命令会长时间无输出地卡住
+ * （CPU 0、无子进程，实测同类命令 `git lfs env`/`git ls-files` 却秒回），
+ * 不设上限会把整个 code 阶段挂死。超时后跳过统计，直接拉取对象。
+ */
+const LFS_PROBE_TIMEOUT_MS = 120_000;
+/** 廉价预检查超时：只读 .gitattributes，正常仓库毫秒级 */
+const LFS_ATTR_TIMEOUT_MS = 30_000;
 
-  log.info(`检测到 ${files.length} 个 LFS 文件，开始拉取对象…`);
+/**
+ * 仓库是否声明了 LFS 过滤规则（index 里的 .gitattributes 含 filter=lfs）。
+ * 没有声明的仓库完全不必召唤 git-lfs —— 那正是会卡住的调用。
+ */
+async function declaresLfs(repoDir: string): Promise<boolean> {
+  const r = await git(
+    ["grep", "--cached", "-l", "-I", "-e", "filter=lfs", "--", "*gitattributes"],
+    { cwd: repoDir, timeoutMs: LFS_ATTR_TIMEOUT_MS },
+  );
+  if (r.code === 0) return true;
+  if (r.code === 1) return false; // 1 = 有路径但无匹配
+  // 超时或异常：保守认为可能有 LFS，交给后面的慢路径判断
+  return true;
+}
+
+/** 拉取全部 LFS 对象并检出（fetch 自带进度输出；无 LFS 的仓库秒回） */
+async function fetchAllLfs(repoDir: string): Promise<LfsResult> {
   const fetch = await git(["lfs", "fetch", "--all", "--prune"], { cwd: repoDir, progress: true });
   if (fetch.code !== 0) {
     return {
@@ -1088,6 +1134,27 @@ export async function syncLfs(repoDir: string): Promise<LfsResult> {
     };
   }
   return { used: true, status: "ok" };
+}
+
+export async function syncLfs(repoDir: string): Promise<LfsResult> {
+  if (!(await declaresLfs(repoDir))) return { used: false, status: "none" };
+
+  const ls = await git(["lfs", "ls-files", "--all"], { cwd: repoDir, timeoutMs: LFS_PROBE_TIMEOUT_MS });
+  if (ls.timedOut) {
+    log.warn(
+      `git lfs ls-files 超过 ${LFS_PROBE_TIMEOUT_MS / 1000}s 未响应（已终止），跳过文件统计，直接拉取 LFS 对象`,
+    );
+    return await fetchAllLfs(repoDir);
+  }
+  if (ls.code !== 0) {
+    return { used: false, status: "skipped", error: "git-lfs 不可用或仓库不受支持" };
+  }
+
+  const files = ls.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (files.length === 0) return { used: false, status: "none" };
+
+  log.info(`检测到 ${files.length} 个 LFS 文件，开始拉取对象…`);
+  return await fetchAllLfs(repoDir);
 }
 
 /** 读取当前 HEAD（无提交时返回 null） */
