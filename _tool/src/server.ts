@@ -84,6 +84,8 @@ interface ProjectRow {
   submodules: { status: StageStatus; count: number; failed: number };
   lfs: { used: boolean; status: StageStatus };
   flags: { gone: boolean; archived: boolean; fork: boolean; private: boolean };
+  /** GitHub 因 DMCA takedown 拒绝访问：仓库页/元数据可能仍在，但 git 拉取被 403 */
+  dmca: boolean;
   /** 冻结记录；null=正常跟踪 */
   frozen: { at: string; note: string | null } | null;
   lastSyncAt: string | null;
@@ -91,7 +93,16 @@ interface ProjectRow {
   errors: { stage: string; message: string }[];
 }
 
-function emptyStages(): Pick<ProjectRow, "code" | "wiki" | "release" | "submodules" | "lfs" | "flags"> {
+/** 错误文本里带 takedown 说明即视为 DMCA 下架（GitHub 的 git 访问返回 403） */
+function isDmca(meta: ProjectMeta): boolean {
+  const text = [meta.code.error ?? "", ...meta.errors.map((e) => e.message)].join("\n");
+  return /dmca|takedown/i.test(text);
+}
+
+function emptyStages(): Pick<
+  ProjectRow,
+  "code" | "wiki" | "release" | "submodules" | "lfs" | "flags" | "dmca"
+> {
   return {
     code: { status: "none", head: null, branches: 0, tags: 0, rewrite: null },
     wiki: { status: "none" },
@@ -99,6 +110,7 @@ function emptyStages(): Pick<ProjectRow, "code" | "wiki" | "release" | "submodul
     submodules: { status: "none", count: 0, failed: 0 },
     lfs: { used: false, status: "none" },
     flags: { gone: false, archived: false, fork: false, private: false },
+    dmca: false,
   };
 }
 
@@ -156,6 +168,7 @@ function rowFromMeta(dir: string, meta: ProjectMeta, groups: GroupsFile): Projec
     sizeBytes: metaSize(meta),
     frozen: meta.frozen ? { at: meta.frozen.at, note: meta.frozen.note ?? null } : null,
     errors: meta.errors.slice(-8).map((e) => ({ stage: e.stage, message: e.message })),
+    dmca: isDmca(meta),
   };
 }
 

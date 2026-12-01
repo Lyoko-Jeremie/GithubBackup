@@ -452,6 +452,11 @@ function rowHtml(p) {
   if (p.flags.gone) tags.push('<span class="tag gone">已消失</span>');
   if (p.flags.archived) tags.push('<span class="tag gone">归档</span>');
   if (p.flags.private) tags.push('<span class="tag gone">私有</span>');
+  if (p.dmca) {
+    const tip = "GitHub 因 DMCA takedown 拒绝访问该仓库（git 返回 403），远程已不可拉取。"
+      + "\n本地已有备份保留，sync 会继续报错；可点「强制冻结」停止重试。";
+    tags.push('<span class="tag gone" title="' + esc(tip) + '">DMCA 下架</span>');
+  }
   if (p.submodules.failed > 0) tags.push('<span class="tag">子模块失败 ' + p.submodules.failed + "</span>");
   if (p.code.rewrite && p.code.rewrite.forced > 0) {
     const rw = p.code.rewrite;
