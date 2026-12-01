@@ -263,6 +263,8 @@ interface RunOptions {
   deep: boolean;
   /** 目录已存在但没有 meta.json 时强制接管 */
   force: boolean;
+  /** freeze 时允许封存尚未同步完整的项目（--allow-incomplete） */
+  allowIncomplete: boolean;
   /** 项目级并发（1~8） */
   concurrency: number;
 }
@@ -411,7 +413,10 @@ function buildArgs(cmd: string, only: string[], groups: string[], opts: RunOptio
   if (groups.length > 0) args.push("--group", groups.join(","));
   // 冻结/解冻只改 meta：不需要阶段开关、哈希、深校验或强制接管
   const isFreeze = cmd === "freeze" || cmd === "unfreeze";
-  if (!isFreeze) {
+  if (isFreeze) {
+    // 界面上的「强制冻结」：允许封存 code.status≠ok 的残缺备份
+    if (cmd === "freeze" && opts.allowIncomplete) args.push("--allow-incomplete");
+  } else {
     if (!opts.code) args.push("--no-code");
     if (!opts.wiki) args.push("--no-wiki");
     if (!opts.release) args.push("--no-release");
@@ -937,6 +942,7 @@ function parseRunQuery(
     hash: flag("hash", true),
     deep: flag("deep", false),
     force: flag("force", false),
+    allowIncomplete: flag("allowIncomplete", false),
     concurrency,
   };
   return { cmd, only, groups, opts };
@@ -969,6 +975,8 @@ function handleRequest(req: Request): Response | Promise<Response> {
           }
         : null,
       lastResult,
+      // 前端据此判断服务端是否支持新按钮；旧进程没有该字段，刷新页面后会提示重启
+      features: { forceFreeze: true, orgExpand: true },
     });
   }
 

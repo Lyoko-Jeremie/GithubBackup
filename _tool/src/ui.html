@@ -471,11 +471,14 @@ function rowHtml(p) {
   const readmeBtn = p.dir
     ? '<button class="sm" data-readme="' + esc(p.dir) + '" title="快速预览项目 README">README</button>'
     : "";
+  const incomplete = !p.pending && p.code.status !== "ok";
   const freezeBtn = frozen
     ? '<button class="sm" data-thaw="' + esc(p.name) + '" title="恢复跟踪，下次同步继续更新">解冻</button>'
-    : '<button class="sm" data-freeze="' + esc(p.name) + '" title="'
-      + (p.pending ? "冻结后不会 clone 该仓库（仍保留在清单中）" : "冻结后不再追踪该仓库的更新（不删除备份）")
-      + '">冻结</button>';
+    : incomplete
+      ? '<button class="sm" data-freeze-force="' + esc(p.name) + '" title="代码备份尚未完整（code.status=' + esc(p.code.status) + '），强制冻结会封存现有数据（会先弹确认）">强制冻结</button>'
+      : '<button class="sm" data-freeze="' + esc(p.name) + '" title="'
+        + (p.pending ? "冻结后不会 clone 该仓库（仍保留在清单中）" : "冻结后不再追踪该仓库的更新（不删除备份）")
+        + '">冻结</button>';
 
   return '<tr class="' + (sel + run + (frozen ? " frozen" : "")).trim() + '" data-name="' + esc(p.name) + '">'
     + '<td><input type="checkbox" data-check="' + esc(p.name) + '"'
@@ -769,7 +772,7 @@ function currentGroupParam() {
   return S.groupFilter ? [S.groupFilter] : [];
 }
 
-async function run(cmd, only, groups) {
+async function run(cmd, only, groups, extra) {
   if (S.running) return;
   const opts = currentOptions();
   const labels = RUN_LABELS[cmd] || { running: "运行中…", done: "任务" };
@@ -783,6 +786,7 @@ async function run(cmd, only, groups) {
   q.set("hash", "1");
   q.set("deep", opts.deep ? "1" : "0");
   q.set("force", opts.force ? "1" : "0");
+  if (extra && extra.allowIncomplete) q.set("allowIncomplete", "1");
   q.set("concurrency", String(opts.concurrency));
 
   setRunning(true, labels.running);
@@ -1372,7 +1376,7 @@ $("checkAll").onchange = (e) => {
   renderTable();
 };
 
-$("rows").addEventListener("click", (e) => {
+$("rows").addEventListener("click", async (e) => {
   const fold = e.target.closest("[data-fold]");
   if (fold) {
     const key = fold.dataset.fold;
@@ -1415,6 +1419,31 @@ $("rows").addEventListener("click", (e) => {
   const fr = e.target.closest("[data-freeze]");
   if (fr) {
     run("freeze", [fr.dataset.freeze]);
+    return;
+  }
+  const ff = e.target.closest("[data-freeze-force]");
+  if (ff) {
+    const name = ff.dataset.freezeForce;
+    // 旧服务端没有 features 字段，不认识 allowIncomplete；先确认再弹确认框
+    let supported = true;
+    try {
+      const st = await fetch("/api/state").then((r) => r.json());
+      supported = Boolean(st && st.features && st.features.forceFreeze);
+    } catch {
+      supported = false;
+    }
+    if (!supported) {
+      appendLine("⚠ 当前服务端是旧版本，不支持强制冻结；请关闭窗口后重新双击 ui.bat 重启界面", "warn");
+      return;
+    }
+    const proj = S.projects.find((x) => x.name === name);
+    const status = proj && proj.code ? proj.code.status : "unknown";
+    const ok = confirm(
+      "「" + name + "」的代码备份尚未完整（code.status=" + status + "）。\n\n" +
+      "冻结会封存现有数据，之后 sync 不再访问该仓库；备份内容与 verify 不受影响。\n\n" +
+      "确认加 --allow-incomplete 强制冻结？",
+    );
+    if (ok) run("freeze", [name], null, { allowIncomplete: true });
     return;
   }
   const th = e.target.closest("[data-thaw]");
