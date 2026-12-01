@@ -127,3 +127,4 @@ KonataDev/Kagami
 TomyJan/SnowLuma
 botuniverse/onebot-11
 LagrangeDev/LagrangeV2
+nanirise/NapCat-backup
