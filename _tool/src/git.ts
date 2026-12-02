@@ -713,11 +713,58 @@ async function listRemoteRefs(
   return map;
 }
 
+/** refs/backup/<ts>/ 下的安全名（同一 ref 在各时间戳目录里名字一致） */
+function backupRefName(ref: string): string {
+  return ref.replace(/^refs\//, "").replace(/[^\w./-]/g, "_");
+}
+
+/**
+ * 读取 refs/backup/* 已归档的「安全 ref 名 → 旧 sha 集合」。
+ * 用于判断某个旧值是否已被历史快照固定：已固定的旧值再 pin 一次没有意义，
+ * 只会让 refs/backup 的条目随同步次数线性膨胀。
+ */
+async function archivedRefs(repoDir: string): Promise<Map<string, Set<string>>> {
+  const map = new Map<string, Set<string>>();
+  const r = await git(["for-each-ref", "--format=%(objectname) %(refname)", "refs/backup"], {
+    cwd: repoDir,
+  });
+  if (r.code !== 0) return map;
+  for (const line of r.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const space = line.indexOf(" ");
+    if (space < 0) continue;
+    const sha = line.slice(0, space);
+    const m = /^refs\/backup\/[^/]+\/(.+)$/.exec(line.slice(space + 1));
+    if (!m) continue;
+    let set = map.get(m[1]);
+    if (!set) map.set(m[1], (set = new Set()));
+    set.add(sha);
+  }
+  return map;
+}
+
 /** 把旧引用写进 refs/backup/<ts>/，保证旧对象不被 gc */
 async function pinRef(repoDir: string, stamp: string, ref: string, sha: string): Promise<boolean> {
-  const safe = ref.replace(/^refs\//, "").replace(/[^\w./-]/g, "_");
+  const safe = backupRefName(ref);
   const r = await git(["update-ref", `refs/backup/${stamp}/${safe}`, sha], { cwd: repoDir });
   return r.code === 0;
+}
+
+/** 仅当该旧值尚未被任何 refs/backup 条目固定时才 pin（避免重复归档） */
+async function pinRefOnce(
+  repoDir: string,
+  stamp: string,
+  ref: string,
+  sha: string,
+  archived: Map<string, Set<string>>,
+): Promise<boolean> {
+  const safe = backupRefName(ref);
+  if (archived.get(safe)?.has(sha)) return false;
+  if (!(await pinRef(repoDir, stamp, ref, sha))) return false;
+  let set = archived.get(safe);
+  if (!set) archived.set(safe, (set = new Set()));
+  set.add(sha);
+  return true;
 }
 
 /** fetch 后兜底：有变化的旧引用写进 refs/backup/<ts>/（skip 为 fetch 前已 pin 的 ref） */
@@ -727,13 +774,14 @@ async function preserveChangedRefs(
   after: Map<string, string>,
   stamp: string,
   skip: Set<string>,
+  archived: Map<string, Set<string>>,
 ): Promise<number> {
   let saved = 0;
   for (const [ref, oldSha] of before) {
     if (skip.has(ref)) continue;
     const newSha = after.get(ref);
     if (newSha === oldSha) continue;
-    if (await pinRef(repoDir, stamp, ref, oldSha)) saved++;
+    if (await pinRefOnce(repoDir, stamp, ref, oldSha, archived)) saved++;
   }
   return saved;
 }
@@ -760,9 +808,11 @@ export async function prePinRefs(
   stamp: string,
   token: string | null,
   tokenHosts?: string[],
+  archived?: Map<string, Set<string>>,
 ): Promise<PrePinResult | null> {
   const remote = await listRemoteRefs(repoDir, token, tokenHosts);
   if (!remote) return null;
+  const seen = archived ?? (await archivedRefs(repoDir));
   const before = await snapshotRefs(repoDir);
   const pinnedRefs: string[] = [];
   const rewrites: RefRewrite[] = [];
@@ -773,7 +823,7 @@ export async function prePinRefs(
     if (remote.has(name)) {
       const newSha = remote.get(name)!;
       if (newSha === oldSha) continue;
-      if (await pinRef(repoDir, stamp, ref, oldSha)) pinnedRefs.push(ref);
+      if (await pinRefOnce(repoDir, stamp, ref, oldSha, seen)) pinnedRefs.push(ref);
       // 新对象尚未下载，分支是否快进要等 fetch 后用 merge-base 判定；
       // tag 被移动没有祖先关系可判，直接视为改写。
       // 本地 refs/heads/* 只保护不告警：它由 checkout 对齐，不代表远程历史变化。
@@ -782,7 +832,7 @@ export async function prePinRefs(
       }
     } else {
       // 远程已不存在：先把本地旧值固定住，再记录为「远程删除」
-      if (await pinRef(repoDir, stamp, ref, oldSha)) pinnedRefs.push(ref);
+      if (await pinRefOnce(repoDir, stamp, ref, oldSha, seen)) pinnedRefs.push(ref);
       if (ref.startsWith("refs/remotes/origin/") || isTag) {
         rewrites.push({ ref, oldSha, newSha: null, forced: false });
       }
@@ -846,9 +896,11 @@ export interface FetchOutcome {
 export async function fetchRepo(repoDir: string, opts: FetchOptions): Promise<FetchOutcome> {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const before = await snapshotRefs(repoDir);
+  // 已归档的旧值集合：同一旧值不再重复 pin（否则 refs/backup 会随同步次数线性膨胀）
+  const archived = await archivedRefs(repoDir);
 
   // ---- 1) fetch 前提前 pin：消除「fetch 成功但 preserve 前被 kill」的窗口 ----
-  const pre = await prePinRefs(repoDir, stamp, opts.token ?? null);
+  const pre = await prePinRefs(repoDir, stamp, opts.token ?? null, opts.tokenHosts, archived);
   let preserved = pre?.pinned ?? 0;
   const prePinned = new Set(pre?.pinnedRefs ?? []);
 
@@ -867,7 +919,7 @@ export async function fetchRepo(repoDir: string, opts: FetchOptions): Promise<Fe
 
   // ---- 2) fetch 后兜底：ls-remote 不可用，或 fetch 结果与预期不一致时仍能保护 ----
   const after = await snapshotRefs(repoDir);
-  preserved += await preserveChangedRefs(repoDir, before, after, stamp, prePinned);
+  preserved += await preserveChangedRefs(repoDir, before, after, stamp, prePinned, archived);
 
   // ---- 3) 判定非快进覆盖（merge-base 需要新对象已下载，所以放在 fetch 之后） ----
   const rewrites = mergeRewrites(pre?.rewrites ?? [], await detectRewrites(repoDir, before, after))
@@ -886,8 +938,12 @@ export async function fetchRepo(repoDir: string, opts: FetchOptions): Promise<Fe
     );
   }
   const deleted = rewrites.filter((r) => !r.forced && r.newSha === null);
-  if (deleted.length > 0) {
-    log.info(`远程已删除 ${deleted.length} 个引用，本地旧值已保留`);
+  // 只报告本次真正新增了归档的删除；历史已归档过的删除不再每轮重复刷屏
+  const deletedNew = deleted.filter((r) => prePinned.has(r.ref));
+  if (deletedNew.length > 0) {
+    log.info(`远程已删除 ${deletedNew.length} 个引用，本地旧值已保留`);
+  } else if (deleted.length > 0) {
+    log.debug(`远程已删除 ${deleted.length} 个引用（历史已归档，本次无需重复保留）`);
   }
 
   const progress = await repoProgress(repoDir);
@@ -1059,7 +1115,8 @@ export async function syncSubmodules(
     const subDir = join(repoDir, rel);
     if (!existsSync(join(subDir, ".git"))) continue;
     try {
-      const pre = await prePinRefs(subDir, stamp, token, tokenHosts);
+      // 子模块同样按「已归档旧值」去重，避免每次同步把同一批旧引用重复写进 refs/backup
+      const pre = await prePinRefs(subDir, stamp, token, tokenHosts, await archivedRefs(subDir));
       if (pre) pinnedSubs += pre.pinned;
     } catch (err) {
       log.debug(`子模块 ${rel} 提前保护失败（忽略）：${err instanceof Error ? err.message : String(err)}`);

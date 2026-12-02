@@ -52,7 +52,13 @@ export interface StateRow {
     rewrite: RewriteBrief | null;
   };
   wiki: { status: StageStatus };
-  release: { status: StageStatus | "error"; count: number };
+  release: {
+    status: StageStatus | "error";
+    /** 远程仍存在的 release 数（历史上的统计口径） */
+    count: number;
+    /** 本地保留的 release 条目总数（含作者已删除的）；旧状态库缺省，界面回退到 count */
+    total?: number;
+  };
   submodules: { status: StageStatus; count: number; failed: number };
   lfs: { used: boolean; status: StageStatus };
   flags: { gone: boolean; archived: boolean; fork: boolean; private: boolean };
@@ -92,7 +98,7 @@ export function emptyStages(): EmptyStages {
   return {
     code: { status: "none", head: null, branches: 0, tags: 0, rewrite: null },
     wiki: { status: "none" },
-    release: { status: "none", count: 0 },
+    release: { status: "none", count: 0, total: 0 },
     submodules: { status: "none", count: 0, failed: 0 },
     lfs: { used: false, status: "none" },
     flags: { gone: false, archived: false, fork: false, private: false },
@@ -137,7 +143,11 @@ export function rowFromMeta(dir: string, meta: ProjectMeta, group: string | null
         : null,
     },
     wiki: { status: meta.wiki.status },
-    release: { status: meta.release.status, count: meta.release.count },
+    release: {
+      status: meta.release.status,
+      count: meta.release.count,
+      total: meta.release.items.length,
+    },
     submodules: {
       status: meta.submodules.status,
       count: meta.submodules.count,

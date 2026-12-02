@@ -556,7 +556,7 @@ function rowHtml(p) {
     + "<td>" + (p.kind === "git" ? '<span class="chip muted">git</span>' : '<span class="chip muted">GitHub</span>') + "</td>"
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.code.status)) + "</td>"
     + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.wiki.status)) + "</td>"
-    + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.release.status) + (p.release.count ? ' <span class="mono">' + p.release.count + "</span>" : "")) + "</td>"
+    + "<td>" + (p.pending ? '<span class="chip muted">-</span>' : chip(p.release.status) + ((p.release.count || p.release.total) ? ' <span class="mono" title="远程仍存在 / 本地保留（含作者已删除）">' + p.release.count + ((p.release.total || 0) > p.release.count ? " / " + p.release.total : "") + "</span>" : "")) + "</td>"
     + '<td class="num">' + (p.pending ? "-" : fmtBytes(p.sizeBytes)) + "</td>"
     + '<td class="mono">' + (p.pending ? "从未" : fmtTime(p.lastSyncAt)) + "</td>"
     + "<td>" + (frozen

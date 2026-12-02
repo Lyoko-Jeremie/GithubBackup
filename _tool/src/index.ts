@@ -1146,7 +1146,10 @@ async function cmdList(cfg: Config): Promise<void> {
       row.kind === "github" ? "GitHub" : "git",
       broken ? "meta 损坏" : row.code.status === "ok" ? (row.code.head ?? "-").slice(0, 8) : row.code.status,
       row.wiki.status,
-      String(row.release.count),
+      (() => {
+        const local = row.release.total || row.release.count;
+        return String(row.release.count) + (local > row.release.count ? "/" + local : "");
+      })(),
       formatBytes(row.sizeBytes),
       formatTime(row.lastSyncAt),
     ]);

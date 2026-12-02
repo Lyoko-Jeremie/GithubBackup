@@ -260,11 +260,16 @@ export async function syncReleases(opts: ReleaseSyncOptions): Promise<ReleaseSta
   // 合并「远程已删除」的历史 release：保留本地记录与文件
   if (opts.prev) {
     const remoteTags = new Set(usable.map((r) => r.tag_name));
-    for (const old of opts.prev.items) {
-      if (!remoteTags.has(old.tag)) {
-        records.push({ ...old, remote: false });
-        log.info(`release ${old.tag} 已从远程消失，本地保留`);
-      }
+    const gone = opts.prev.items.filter((old) => !remoteTags.has(old.tag));
+    for (const old of gone) {
+      records.push({ ...old, remote: false });
+    }
+    // 只有「上一轮还在远程、这一轮消失」才提示；此前已标记 remote=false 的不再每轮刷屏
+    const firstGone = gone.filter((old) => old.remote !== false);
+    for (const old of firstGone) log.info(`release ${old.tag} 已从远程消失，本地保留`);
+    const repeated = gone.length - firstGone.length;
+    if (repeated > 0) {
+      log.debug(`另有 ${repeated} 个已删除 release 本地保留（此前已记录）`);
     }
   }
 
