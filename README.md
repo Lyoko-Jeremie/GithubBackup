@@ -62,7 +62,7 @@ bun run src/index.ts sync --only junegunn/fzf
 bun run src/index.ts sync --only https://git.tartarus.org/simon/putty.git   # 非 GitHub 来源直接写 URL
 ```
 
-Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`、`verify.bat`、`freeze.bat`、`unfreeze.bat`、`ui.bat`：它们会自动进入 `_tool` 目录，附加参数直接接在后面（如 `sync.bat --only owner/repo`）。七个脚本采用 GBK 编码，只在调用 bun 前切一次 UTF-8 代码页，之后不再切回——切回会让 cmd 清空已显示的输出。
+Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`、`verify.bat`、`freeze.bat`、`unfreeze.bat`、`sync-state.bat`、`ui.bat`：它们会自动进入 `_tool` 目录，附加参数直接接在后面（如 `sync.bat --only owner/repo`）。八个脚本采用 GBK 编码，只在调用 bun 前切一次 UTF-8 代码页，之后不再切回——切回会让 cmd 清空已显示的输出。
 
 注意：`chcp 65001` 之后 cmd 会按 UTF-8 解码脚本的后续行，GBK 中文在那里必然乱码（表现为一串方框）。所以脚本里的中文提示只能写在切换代码页之前，切到 65001 后只放 ASCII，或者干脆把提示交给程序自己输出。
 
