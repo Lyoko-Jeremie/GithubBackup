@@ -251,3 +251,4 @@ maykzera/victory-rtx3060
 elaboratecl/victory-amd-4k
 kylepelham/el1xr
 p-e-w/heretic
+ProjectLeonida/Mandy-MacOS
