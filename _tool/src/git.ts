@@ -1268,6 +1268,202 @@ export async function inspectRepo(repoDir: string): Promise<RepoInfo> {
   return info;
 }
 
+// ---------------------------------------------------------------- 分支 / 提交历史查看
+
+/** 供控制台「详情」抽屉展示的分支信息 */
+export interface GitBranchInfo {
+  ref: string;
+  name: string;
+  kind: "local" | "remote";
+  sha: string;
+  date: string | null;
+  author: string | null;
+  subject: string | null;
+  isHead: boolean;
+}
+
+export interface GitCommitInfo {
+  sha: string;
+  short: string;
+  author: string;
+  email: string;
+  date: string;
+  subject: string;
+}
+
+export interface GitTagInfo {
+  ref: string;
+  name: string;
+  sha: string;
+  date: string | null;
+  subject: string | null;
+}
+
+export interface GitHistoryInfo {
+  head: string | null;
+  headBranch: string | null;
+  defaultBranch: string | null;
+  shallow: boolean;
+  partial: boolean;
+  branches: GitBranchInfo[];
+  branchesTruncated: boolean;
+  tags: GitTagInfo[];
+  tagsTruncated: boolean;
+  backups: { ref: string; sha: string; date: string | null }[];
+  commits: {
+    ref: string;
+    total: number;
+    items: GitCommitInfo[];
+    hasMore: boolean;
+  };
+}
+
+const MAX_BRANCHES = 500;
+const MAX_TAGS = 500;
+const MAX_BACKUPS = 200;
+const REF_FMT = "%(refname)%00%(objectname)%00%(committerdate:iso-strict)%00%(authorname)%00%(subject)";
+const LOG_FMT = "%H%x00%an%x00%ae%x00%cI%x00%s";
+
+/**
+ * 只读地读取本地备份仓库的分支、tag 与提交历史。
+ * 不联网、不改任何 ref；用于控制台详情抽屉。
+ */
+export async function inspectGitHistory(
+  repoDir: string,
+  opts: { ref?: string | null; limit?: number; skip?: number } = {},
+): Promise<GitHistoryInfo> {
+  if (!existsSync(join(repoDir, ".git"))) {
+    throw new Error("code/.git 不存在（可能尚未备份，或备份目录被删除）");
+  }
+  const limit = Math.min(100, Math.max(1, Math.floor(opts.limit ?? 30)));
+  const skip = Math.max(0, Math.floor(opts.skip ?? 0));
+  const base = repoGitArgs(repoDir);
+  const gitOpts = { cwd: repoDir, timeoutMs: 20000 };
+
+  const refRes = await git(
+    [...base, "for-each-ref", `--format=${REF_FMT}`, "refs/heads", "refs/remotes", "refs/tags", "refs/backup"],
+    gitOpts,
+  );
+  if (refRes.code !== 0) {
+    throw new Error(`读取引用失败：${(refRes.stderr || refRes.stdout).trim() || `exit ${refRes.code}`}`);
+  }
+
+  const branches: GitBranchInfo[] = [];
+  const tags: GitTagInfo[] = [];
+  const backups: { ref: string; sha: string; date: string | null }[] = [];
+  for (const line of refRes.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const [ref, sha, date, author, subject] = line.split("\0");
+    if (!ref || !sha) continue;
+    if (ref.startsWith("refs/heads/")) {
+      branches.push({
+        ref,
+        name: ref.slice("refs/heads/".length),
+        kind: "local",
+        sha,
+        date: date || null,
+        author: author || null,
+        subject: subject || null,
+        isHead: false,
+      });
+    } else if (ref.startsWith("refs/remotes/")) {
+      const name = ref.slice("refs/remotes/".length);
+      if (name.endsWith("/HEAD")) continue; // symbolic ref，避免重复条目
+      branches.push({
+        ref,
+        name,
+        kind: "remote",
+        sha,
+        date: date || null,
+        author: author || null,
+        subject: subject || null,
+        isHead: false,
+      });
+    } else if (ref.startsWith("refs/tags/")) {
+      tags.push({ ref, name: ref.slice("refs/tags/".length), sha, date: date || null, subject: subject || null });
+    } else if (ref.startsWith("refs/backup/")) {
+      backups.push({ ref, sha, date: date || null });
+    }
+  }
+
+  const headRes = await git([...base, "rev-parse", "--verify", "HEAD"], gitOpts);
+  const head = headRes.code === 0 ? headRes.stdout.trim() || null : null;
+  const branchRes = await git([...base, "symbolic-ref", "--short", "HEAD"], gitOpts);
+  const headBranch = branchRes.code === 0 ? branchRes.stdout.trim() || null : null;
+  for (const b of branches) b.isHead = b.kind === "local" && b.name === headBranch;
+
+  const defaultBranch = (await detectDefaultBranch(repoDir)) ?? headBranch;
+  const prog = await repoProgress(repoDir);
+
+  // 选提交列表对应的 ref：显式指定 > HEAD 分支 > 默认分支 > 第一个本地分支 > HEAD
+  const want = (opts.ref ?? "").trim();
+  let chosen: string | null = null;
+  if (want) {
+    const found =
+      branches.find((b) => b.ref === want || b.name === want) ?? tags.find((t) => t.ref === want || t.name === want);
+    if (!found) throw new Error(`分支或 tag 不存在：${want}`);
+    chosen = found.ref;
+  } else if (headBranch && branches.some((b) => b.ref === `refs/heads/${headBranch}`)) {
+    chosen = `refs/heads/${headBranch}`;
+  } else if (defaultBranch && branches.some((b) => b.ref === `refs/heads/${defaultBranch}`)) {
+    chosen = `refs/heads/${defaultBranch}`;
+  } else if (branches.some((b) => b.kind === "local")) {
+    chosen = branches.find((b) => b.kind === "local")!.ref;
+  } else if (head) {
+    chosen = "HEAD";
+  }
+
+  let total = 0;
+  const items: GitCommitInfo[] = [];
+  let hasMore = false;
+  if (chosen) {
+    const countRes = await git([...base, "rev-list", "--count", chosen], gitOpts);
+    if (countRes.code === 0) total = Number(countRes.stdout.trim()) || 0;
+    const logRes = await git(
+      [...base, "log", `--format=${LOG_FMT}`, "--date=iso-strict", "-n", String(limit + 1), "--skip", String(skip), chosen],
+      gitOpts,
+    );
+    if (logRes.code !== 0) {
+      throw new Error(`读取提交历史失败：${(logRes.stderr || logRes.stdout).trim() || `exit ${logRes.code}`}`);
+    }
+    for (const line of logRes.stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      const [sha, author, email, date, subject] = line.split("\0");
+      if (!sha) continue;
+      items.push({
+        sha,
+        short: sha.slice(0, 8),
+        author: author || "",
+        email: email || "",
+        date: date || "",
+        subject: subject || "",
+      });
+    }
+    if (items.length > limit) {
+      items.length = limit;
+      hasMore = true;
+    }
+  }
+
+  branches.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "local" ? -1 : 1));
+  tags.sort((a, b) => a.name.localeCompare(b.name));
+  backups.sort((a, b) => b.ref.localeCompare(a.ref));
+
+  return {
+    head,
+    headBranch,
+    defaultBranch: defaultBranch ?? null,
+    shallow: prog.shallow,
+    partial: prog.partial,
+    branches: branches.slice(0, MAX_BRANCHES),
+    branchesTruncated: branches.length > MAX_BRANCHES,
+    tags: tags.slice(0, MAX_TAGS),
+    tagsTruncated: tags.length > MAX_TAGS,
+    backups: backups.slice(0, MAX_BACKUPS),
+    commits: { ref: chosen ?? "", total, items, hasMore },
+  };
+}
+
 /** 组装 CodeRecord */
 export function toCodeRecord(info: RepoInfo, lfs: LfsResult, status: StageStatus): CodeRecord {
   return {

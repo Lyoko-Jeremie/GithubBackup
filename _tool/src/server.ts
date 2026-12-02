@@ -38,6 +38,7 @@ import {
   validateGroupName,
   type GroupsFile,
 } from "./groups.ts";
+import { inspectGitHistory, type GitHistoryInfo } from "./git.ts";
 import { loadFrozenSafe } from "./frozen.ts";
 import { GitHub, type GhRepo } from "./github.ts";
 import { findProjectDirs, parseReposFile, readMeta } from "./meta.ts";
@@ -912,6 +913,28 @@ function readHead(file: string, maxBytes: number): { text: string; size: number;
   }
 }
 
+// ---------------------------------------------------------------- git 详情查询
+
+const GIT_INFO_TTL = 15_000;
+const GIT_INFO_MAX = 200;
+const gitInfoCache = new Map<string, { at: number; value: GitHistoryInfo }>();
+let gitQueryActive = 0;
+const gitQueryQueue: (() => void)[] = [];
+
+/** 同一时刻最多 4 个 git 只读查询，避免开窗瞬间打满磁盘 */
+async function withGitSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (gitQueryActive >= 4) {
+    await new Promise<void>((resolve) => gitQueryQueue.push(resolve));
+  }
+  gitQueryActive++;
+  try {
+    return await fn();
+  } finally {
+    gitQueryActive--;
+    gitQueryQueue.shift()?.();
+  }
+}
+
 // ---------------------------------------------------------------- HTTP
 
 function json(data: unknown, status = 200): Response {
@@ -1118,6 +1141,38 @@ function handleRequest(req: Request): Response | Promise<Response> {
       // 同步任务启动时已读过清单，运行中添加的条目不会进当前这轮
       const note = current?.running ? "当前任务已读取过清单，新条目下一轮生效" : "";
       return json({ ok: true, added: plan.newLines, note, ...plan });
+    })();
+  }
+
+  if (path === "/api/git-info") {
+    return (async () => {
+      if (req.method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
+      const dirRaw = url.searchParams.get("dir") ?? "";
+      if (!dirRaw) return json({ ok: false, error: "缺少 dir" }, 400);
+      const dir = resolve(dirRaw);
+      if (!isInside(ROOT_DIR, dir)) return json({ ok: false, error: "只能查询备份根目录内的项目" }, 400);
+      if (!existsSync(join(dir, "meta.json"))) return json({ ok: false, error: "项目不存在" }, 404);
+      const repoDir = join(dir, "code");
+      if (!existsSync(repoDir)) return json({ ok: false, error: "该项目还没有代码备份（code 目录不存在）" }, 404);
+      const ref = url.searchParams.get("ref");
+      const limitRaw = Number(url.searchParams.get("limit") ?? "30");
+      const skipRaw = Number(url.searchParams.get("skip") ?? "0");
+      const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.floor(limitRaw))) : 30;
+      const skip = Number.isFinite(skipRaw) ? Math.max(0, Math.floor(skipRaw)) : 0;
+      const key = `${dir}|${ref ?? ""}|${limit}|${skip}`;
+      const hit = gitInfoCache.get(key);
+      if (hit && Date.now() - hit.at < GIT_INFO_TTL) return json({ ok: true, cached: true, ...hit.value });
+      try {
+        const value = await withGitSlot(() => inspectGitHistory(repoDir, { ref, limit, skip }));
+        gitInfoCache.set(key, { at: Date.now(), value });
+        if (gitInfoCache.size > GIT_INFO_MAX) {
+          const oldest = [...gitInfoCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+          if (oldest) gitInfoCache.delete(oldest[0]);
+        }
+        return json({ ok: true, ...value });
+      } catch (err) {
+        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+      }
     })();
   }
 
