@@ -15,3 +15,6 @@ _tool/node_modules/
 net-speed-history.json
 *.part
 *.tmp
+
+# 根目录状态库（列表缓存，可由 sync-state 从 meta.json 重建）
+backup-state.sqlite*

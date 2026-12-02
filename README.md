@@ -52,6 +52,7 @@ bun run sync          # 创建 + 增量更新全部项目
 bun run new           # 只备份 repos.txt 中尚未备份的新项目
 bun run list          # 查看已备份项目状态
 bun run verify        # 校验备份完整性（见下文「校验（verify）」）
+bun run src/index.ts sync-state   # 把各项目 meta.json 的摘要同步进根目录状态库
 ```
 
 也可以直接指定项目：
@@ -65,14 +66,16 @@ Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`
 
 注意：`chcp 65001` 之后 cmd 会按 UTF-8 解码脚本的后续行，GBK 中文在那里必然乱码（表现为一串方框）。所以脚本里的中文提示只能写在切换代码页之前，切到 65001 后只放 ASCII，或者干脆把提示交给程序自己输出。
 
-`new` 判定依据是备份目录下是否存在该项目的 `meta.json`：已备份的跳过，只处理新增条目；如果 `repos.txt` 里没有新项目，它会直接提示并退出。`sync` 则是全量增量更新（已备份的也会 fetch 一遍）。
+`new` 判定依据是状态库中是否已有该项目（即备份目录下存在 `meta.json`）：已备份的跳过，只处理新增条目；如果 `repos.txt` 里没有新项目，它会直接提示并退出。`sync` 则是全量增量更新（已备份的也会 fetch 一遍）。
+
+项目列表不再在启动时逐个打开 `meta.json`，而是读根目录的 `backup-state.sqlite`（每个项目的摘要缓存）。`meta.json` 仍是内容真相：`sync` 只在项目内容确实变化时才写 meta，没变化就只更新状态库里的「最后检查时间」。若手工改过 meta 或状态库被删，运行 `bun run src/index.ts sync-state`（界面上的「同步状态」按钮）会扫描所有项目并修正；状态库缺失时启动也会自动重建。
 
 ## 图形界面（可选）
 
 不想记参数时，双击根目录的 `ui.bat`（或 `cd _tool && bun run ui`）：它在 `127.0.0.1:39471` 起一个本地控制台并自动打开浏览器。
 
 - 项目列表：来源（GitHub / git）、code / wiki / release 状态、占用大小、最后同步时间；有问题的项目带 ⚠，鼠标悬停看原因；
-- 按钮：添加仓库、同步全部、同步选中（先勾选项目）、只同步新项目、校验完整、停止；
+- 按钮：添加仓库、同步全部、同步选中（先勾选项目）、只同步新项目、校验完整、同步状态、停止；「同步状态」把各项目 `meta.json` 的摘要重新写进根目录状态库，用于修复列表与实际不一致；
 - 「添加仓库」弹出对话框，粘贴 GitHub 网页链接（含 `/tree/main` 等后缀也行）或任意 git 克隆地址（`https://`、`ssh://`、`git@host:path`），一行一个可批量；对话框里实时预览解析结果，只把新条目追加进 `repos.txt`，已列清单或已备份的自动跳过。添加后显示为「待备份」，点「只同步新项目」开始备份；
 - 组织/用户主页：同一对话框里可以粘贴 `https://github.com/<owner>`、`https://github.com/orgs/<owner>` 或 `@<owner>`，会分页拉取该账号的全部公开仓库（`/orgs/{owner}` 404 时自动回退 `/users/{owner}`），预览里按账号显示「共 N 个 / 新增 / 已在清单 / 已备份」，可勾选是否包含 fork 与已归档仓库；列表缓存 10 分钟，反复预览不会重复请求 API；
 - 阶段开关：代码 / wiki / release / LFS / 深度校验，对应命令行的 `--no-*` 与 `--deep`；
@@ -210,6 +213,7 @@ bun run src/index.ts freeze --group 旧项目 --reason "已归档"
 | `<根>/repos.txt` | 输入清单 |
 | `<根>/groups.json` | 分组归属（不存在时全部视为未分组） |
 | `<根>/frozen.json` | 清单里尚未备份条目的冻结状态（已备份项目的冻结在各自 `meta.json`） |
+| `<根>/backup-state.sqlite` | 项目摘要/运行状态缓存（可删，`sync-state` 会重建；已在 `.gitignore` 中忽略） |
 | `<根>/GH_TOKEN.txt` | token（已在 `.gitignore` 中忽略） |
 | `<根>/<owner>___<repo>/` | GitHub 项目的备份 |
 | `<根>/<host>___<path___...>/` | 非 GitHub 来源的备份（只有 code） |

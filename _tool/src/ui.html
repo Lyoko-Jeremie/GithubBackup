@@ -323,6 +323,7 @@
       <select id="groupFilter" title="按分组筛选列表；运行按钮也会只处理筛选出的组"></select>
       <div class="spacer"></div>
       <button id="btnGroup" class="sm" disabled>设置分组</button>
+      <button id="btnStateSync" class="sm" title="把各项目 meta.json 的摘要同步进根目录状态库（列表与实际不一致时用）">同步状态</button>
       <button id="btnRefresh" class="sm">刷新</button>
       <button id="btnRepos" class="sm">编辑清单</button>
     </div>
@@ -673,6 +674,7 @@ function updateButtons() {
   $("btnSync").disabled = S.running;
   $("btnNew").disabled = S.running;
   $("btnVerify").disabled = S.running;
+  $("btnStateSync").disabled = S.running;
   $("btnStop").disabled = !S.running;
   $("btnRefresh").disabled = false;
 }
@@ -835,6 +837,7 @@ const RUN_LABELS = {
   verify: { running: "校验中…", done: "校验" },
   freeze: { running: "冻结中…", done: "冻结" },
   unfreeze: { running: "解冻中…", done: "解冻" },
+  "sync-state": { running: "同步状态中…", done: "状态同步" },
 };
 
 /** 当前分组筛选对应的 --group 参数；「未分组」是合法特殊值 */
@@ -1659,6 +1662,7 @@ $("btnVerify").onclick = () => run("verify", null, currentGroupParam());
 $("groupFilter").onchange = (e) => { S.groupFilter = e.target.value; renderTable(); };
 $("btnStop").onclick = stopRun;
 $("btnRefresh").onclick = loadProjects;
+$("btnStateSync").onclick = () => run("sync-state", null, null);
 $("btnRepos").onclick = openRepos;
 $("btnClear").onclick = () => { $("log").innerHTML = ""; clearProgress(); };
 $("reposSave").onclick = saveRepos;

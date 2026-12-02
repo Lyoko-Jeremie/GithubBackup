@@ -41,9 +41,17 @@ import {
   projectDirFor,
   readMeta,
   replaceReposEntry,
-  targetsFromScanAny,
   writeMetaAsync,
 } from "./meta.ts";
+import {
+  contentSignature,
+  ensureState,
+  rowFromMeta,
+  statePath,
+  StateStore,
+  targetFromRow,
+  type StateRow,
+} from "./state.ts";
 import { sanitizeSegment } from "./paths.ts";
 import { syncReleases } from "./release.ts";
 import {
@@ -136,7 +144,7 @@ function inGroupFilter(filter: GroupFilter, groups: GroupsFile, key: string): bo
   return group === null ? filter.ungrouped : filter.names.has(group);
 }
 
-function loadTargets(cfg: Config): Target[] {
+function loadTargets(cfg: Config, rows: StateRow[]): Target[] {
   const map = new Map<string, Target>();
   const put = (t: Target): void => {
     const key = sourceKey(t);
@@ -149,7 +157,8 @@ function loadTargets(cfg: Config): Target[] {
     }
   };
 
-  for (const t of targetsFromScanAny(cfg.rootDir, cfg.backupDir)) put(t);
+  // 已备份项目来自根目录状态库（不再逐个打开 meta.json）
+  for (const row of rows) put(targetFromRow(row));
   for (const t of parseReposFile(cfg.reposFile)) put(t);
 
   const onlyKeys = new Set<string>();
@@ -185,6 +194,26 @@ function computeBytes(meta: ProjectMeta): { code: number; release: number } {
     0,
   );
   return { code, release };
+}
+
+/** 把项目最新摘要写进状态库（meta 写盘后调用；失败只告警，不影响同步） */
+function saveStateRow(store: StateStore | null, dir: string, meta: ProjectMeta): void {
+  if (!store) return;
+  try {
+    const st = statSync(metaPath(dir));
+    store.upsert(rowFromMeta(dir, meta), { mtimeMs: st.mtimeMs, size: st.size });
+  } catch (err) {
+    log.warn(`状态库更新失败（忽略，可用 sync-state 修复）：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** 状态库里的行是否整仓冻结（stages 含 all，或 code/wiki/release 全冻结） */
+function isRowFullyFrozen(row: StateRow | undefined): boolean {
+  const stages = row?.frozen?.stages ?? [];
+  return (
+    stages.includes("all") ||
+    (stages.includes("code") && stages.includes("wiki") && stages.includes("release"))
+  );
 }
 
 function formatBytes(n: number): string {
@@ -232,6 +261,7 @@ async function syncOne(
   cfg: Config,
   gh: GitHub,
   target: Target,
+  store: StateStore,
 ): Promise<SyncResult> {
   const now = () => new Date().toISOString();
   const label = sourceLabel(target);
@@ -345,6 +375,7 @@ async function syncOne(
           meta.flags.gone = true;
           meta.errors = [{ at: now(), stage: "api", message: "仓库不存在或无权访问（可能已删除/转私有）" }];
           await writeMetaAsync(projectDir, meta);
+          saveStateRow(store, projectDir, meta);
           log.warn("仓库已不可访问，保留现有备份，不再更新");
           return { ...result, status: "gone", messages: ["仓库已不可访问（404）"] };
         }
@@ -368,6 +399,7 @@ async function syncOne(
   }
 
   if (!meta) meta = defaultMeta(target, repoInfo ?? undefined);
+  const beforeSig = contentSignature(meta);
   if (repoInfo) {
     // GitHub 改名/转移后 API 返回当前名字：跟随更新 meta 身份，并把分组、
     // 待备份冻结名单里的旧 key 一起迁到新 key（否则界面会一直显示「待备份」）
@@ -631,8 +663,16 @@ async function syncOne(
   }
 
   meta.errors = errors;
-  meta.timestamps.lastSyncAt = now();
-  await writeMetaAsync(projectDir, meta);
+  // 只有实质内容变化才写 meta；否则保留原文件的 mtime，避免下次启动又被杀软扫描。
+  // lastSyncAt 也只在内容变化时前移，保证 db 摘要与 meta 的「最后同步」一致。
+  const changed = contentSignature(meta) !== beforeSig;
+  if (changed) {
+    meta.timestamps.lastSyncAt = now();
+    await writeMetaAsync(projectDir, meta);
+  } else {
+    log.debug("内容无变化，跳过写 meta");
+  }
+  saveStateRow(store, projectDir, meta);
 
   const bytes = computeBytes(meta);
   result.codeBytes = bytes.code;
@@ -650,10 +690,20 @@ async function syncOne(
 }
 
 async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
-  let targets = loadTargets(cfg);
+  const startedAt = Date.now();
+  const store = ensureState(cfg.rootDir, cfg.backupDir, (done, total) => {
+    if (done === total || done % 25 === 0) log.progress(`扫描状态库 ${done}/${total}…`);
+  });
+  const stateRows = store.rows();
+  log.info(
+    `状态库：${stateRows.length} 个项目（${statePath(cfg.rootDir)}，加载 ${Date.now() - startedAt}ms）`,
+  );
+  const rowByKey = new Map(stateRows.map((r) => [r.key, r]));
+
+  let targets = loadTargets(cfg, stateRows);
   if (onlyNew) {
-    // “已备份” = 备份目录（或旧布局根目录）下存在 meta.json
-    const backed = new Set(targetsFromScanAny(cfg.rootDir, cfg.backupDir).map((t) => sourceKey(t)));
+    // “已备份” = 状态库中已有该项目（meta 存在）
+    const backed = new Set(stateRows.map((r) => r.key));
     const total = targets.length;
     targets = targets.filter((t) => !backed.has(sourceKey(t)));
     if (total > 0) log.info(`候选 ${total} 个，已备份跳过 ${total - targets.length} 个，本次处理 ${targets.length} 个新项目`);
@@ -665,15 +715,11 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   const frozenTargets: Target[] = [];
   const activeTargets: Target[] = [];
   for (const t of targets) {
-    const dir = projectDirFor(cfg.rootDir, cfg.backupDir, sourceFolderName(t));
-    let m: ProjectMeta | null = null;
-    try {
-      if (existsSync(metaPath(dir))) m = readMeta(dir);
-    } catch {
-      /* meta 损坏：交给 syncOne 统一报错，不在这里吞掉 */
+    if (isRowFullyFrozen(rowByKey.get(sourceKey(t))) || isFrozenKey(frozenList, sourceKey(t))) {
+      frozenTargets.push(t);
+    } else {
+      activeTargets.push(t);
     }
-    if ((m && isFullyFrozen(m)) || isFrozenKey(frozenList, sourceKey(t))) frozenTargets.push(t);
-    else activeTargets.push(t);
   }
   if (frozenTargets.length > 0) {
     log.info(`已冻结跳过 ${frozenTargets.length} 个（不访问远程）：${frozenTargets.map((t) => sourceLabel(t)).join(", ")}`);
@@ -686,13 +732,16 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   if (targets.length === 0) {
     if (frozenTargets.length > 0) {
       log.ok(`本次目标全部已冻结（${frozenTargets.length} 个），未做任何网络请求；如需更新请先执行 unfreeze。`);
+      store.close();
       return;
     }
     if (onlyNew) {
       log.ok("repos.txt 中的项目都已备份，没有新项目需要处理。");
+      store.close();
       return;
     }
     log.warn(`没有可同步的目标。请在 ${cfg.reposFile} 中按每行 owner/repo 或 git URL 填写，或用 --only 指定。`);
+    store.close();
     return;
   }
 
@@ -700,6 +749,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   const gh = new GitHub({ token: cfg.token, retries: cfg.retries });
   // 按目标下标预分配：并发完成顺序随机，汇总仍按原清单顺序输出
   const results: Array<SyncResult | null> = new Array(targets.length).fill(null);
+  let finished = 0;
 
   await runPool(targets, cfg.concurrency, async (target, index) => {
     const label = sourceLabel(target);
@@ -708,7 +758,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
       log.section(label);
       if (target.kind === "git") log.info("非 GitHub 来源：只备份 git 仓库代码");
       try {
-        const r = await syncOne(cfg, gh, target);
+        const r = await syncOne(cfg, gh, target, store);
         results[index] = r;
         if (r.status === "ok") log.ok("同步完成");
         else if (r.status === "empty") log.info("空仓库（无分支/tag），跳过");
@@ -729,7 +779,13 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
         };
       }
     });
+    finished++;
+    if (finished === targets.length || finished % 10 === 0) {
+      log.info(`同步进度 ${finished}/${targets.length}`);
+    }
   });
+
+  store.close();
 
   const done = results.filter((r): r is SyncResult => r !== null);
   const count = (s: SyncResult["status"]): number => done.filter((r) => r.status === s).length;
@@ -840,6 +896,20 @@ async function cmdMigrateBackup(cfg: Config): Promise<void> {
     }
   }
   log.section(`迁移完成：成功 ${moved}，跳过 ${skipped}，失败 ${failed}`);
+  if (!cfg.dryRun && moved > 0) {
+    // 目录位置变了，状态库里的 dir 需要跟着更新（只重读 mtime/size 变化的项目）
+    const store = new StateStore(cfg.rootDir);
+    try {
+      const r = store.syncFromMeta(cfg.backupDir, (done, total) => {
+        if (done === total || done % 25 === 0) log.progress(`同步状态库 ${done}/${total}…`);
+      });
+      log.info(`状态库已更新：${r.total} 个项目`);
+    } catch (err) {
+      log.warn(`迁移后更新状态库失败（可运行 sync-state 修复）：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      store.close();
+    }
+  }
   if (failed > 0) process.exitCode = 1;
 }
 
@@ -859,6 +929,8 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
     process.exitCode = 1;
     return;
   }
+
+  const store = new StateStore(cfg.rootDir);
 
   const dirs = findProjectDirsAny(cfg.rootDir, cfg.backupDir);
   const matched = new Set<string>();
@@ -898,6 +970,7 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
       if (meta.frozen) {
         meta.frozen = null;
         await writeMetaAsync(dir, meta);
+        saveStateRow(store, dir, meta);
       }
       if (listed) setFrozen(cfg.rootDir, key, null);
       log.ok(`${label} 已解冻，下次 sync 恢复更新`);
@@ -923,6 +996,7 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
         fingerprint: freezeFingerprint(meta),
       };
       await writeMetaAsync(dir, meta);
+      saveStateRow(store, dir, meta);
       setFrozen(cfg.rootDir, key, null);
       log.ok(`${label} 已冻结：sync 不再访问该仓库（备份与 verify 不受影响）`);
       changed++;
@@ -946,6 +1020,7 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
       fingerprint: freezeFingerprint(meta),
     };
     await writeMetaAsync(dir, meta);
+    saveStateRow(store, dir, meta);
     log.ok(`${label} 已冻结：sync 不再访问该仓库（备份与 verify 不受影响）`);
     changed++;
   }
@@ -1000,7 +1075,31 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
 
   log.section(unfreeze ? "解冻汇总" : "冻结汇总");
   log.info(`${unfreeze ? "解冻" : "冻结"} ${changed} 个${failed > 0 ? `，${failed} 个未处理` : ""}`);
+  store.close();
   if (failed > 0) process.exitCode = 1;
+}
+
+/**
+ * 手动状态同步：扫描所有 meta.json，把列表摘要同步进根目录状态库。
+ * 只重读 mtime/size 变化的项目，并删除磁盘上已不存在的行；meta 仍是内容真相。
+ */
+async function cmdSyncState(cfg: Config): Promise<void> {
+  const started = Date.now();
+  const store = new StateStore(cfg.rootDir);
+  log.info(`状态库：${statePath(cfg.rootDir)}`);
+  if (store.count() === 0 || !store.isReady(cfg.backupDir)) {
+    log.info("状态库为空或与当前根目录/备份目录不匹配，本次会全量扫描…");
+  }
+  const result = store.syncFromMeta(cfg.backupDir, (done, total) => {
+    if (done === total || done % 25 === 0) log.progress(`同步状态 ${done}/${total}…`);
+  });
+  store.close();
+  log.section("状态同步完成");
+  log.info(
+    `共 ${result.total} 个项目：新增 ${result.added}，更新 ${result.updated}，未变 ${result.unchanged}，移除 ${result.removed}` +
+      `${result.broken > 0 ? `，读取失败 ${result.broken}` : ""}（${Date.now() - started}ms）`,
+  );
+  if (result.broken > 0) log.warn("部分 meta.json 无法读取，已保留原状态；请先检查这些项目");
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -1009,8 +1108,12 @@ function formatTime(iso: string | null | undefined): string {
 }
 
 async function cmdList(cfg: Config): Promise<void> {
-  const dirs = findProjectDirsAny(cfg.rootDir, cfg.backupDir);
-  if (dirs.length === 0) {
+  const store = ensureState(cfg.rootDir, cfg.backupDir, (done, total) => {
+    if (done === total || done % 25 === 0) log.progress(`扫描状态库 ${done}/${total}…`);
+  });
+  const rows = store.rows();
+  store.close();
+  if (rows.length === 0) {
     log.info("还没有任何已备份项目。");
     return;
   }
@@ -1030,29 +1133,22 @@ async function cmdList(cfg: Config): Promise<void> {
     buckets.get(group)!.push(cells);
   };
 
-  for (const dir of dirs) {
-    let meta: ProjectMeta;
-    try {
-      meta = readMeta(dir)!;
-    } catch (err) {
-      push(null, [dir, "meta 损坏", String(err), "", "", "", ""]);
-      continue;
-    }
-    const key = sourceKey({ host: meta.id.host, path: meta.id.path });
+  for (const row of rows) {
+    const key = row.key;
     if (onlyKeys.size > 0 && !onlyKeys.has(key)) continue;
     if (groupFilter && !inGroupFilter(groupFilter, groups, key)) continue;
-    if (meta.frozen) frozenCount++;
-    const bytes = computeBytes(meta);
-    totalCode += bytes.code;
-    totalRelease += bytes.release;
+    if (row.frozen) frozenCount++;
+    totalCode += row.codeBytes;
+    totalRelease += row.releaseBytes;
+    const broken = row.errors.some((e) => e.stage === "meta");
     push(groupOf(groups, key), [
-      sourceLabel(meta.id) + (meta.frozen ? " [冻结]" : ""),
-      meta.id.kind === "github" ? "GitHub" : "git",
-      meta.code.status === "ok" ? (meta.code.head ?? "-").slice(0, 8) : meta.code.status,
-      meta.wiki.status,
-      String(meta.release.count),
-      formatBytes(bytes.code + bytes.release),
-      formatTime(meta.timestamps.lastSyncAt),
+      row.name + (row.frozen ? " [冻结]" : ""),
+      row.kind === "github" ? "GitHub" : "git",
+      broken ? "meta 损坏" : row.code.status === "ok" ? (row.code.head ?? "-").slice(0, 8) : row.code.status,
+      row.wiki.status,
+      String(row.release.count),
+      formatBytes(row.sizeBytes),
+      formatTime(row.lastSyncAt),
     ]);
   }
 
@@ -1290,7 +1386,12 @@ async function cmdVerify(cfg: Config): Promise<void> {
   // 每个项目只读自己的目录，互不干扰；结果按项目顺序合并，输出顺序与串行时一致。
   const jobs: Array<{ dir: string; meta: ProjectMeta; name: string }> = [];
   const loadIssues: string[] = [];
+  let loadDone = 0;
   for (const dir of dirs) {
+    loadDone++;
+    if (loadDone === dirs.length || loadDone % 25 === 0) {
+      log.progress(`读取 meta ${loadDone}/${dirs.length}…`);
+    }
     let meta: ProjectMeta;
     try {
       meta = readMeta(dir)!;
@@ -1416,6 +1517,9 @@ async function main(): Promise<void> {
       break;
     case "unfreeze":
       await cmdFreeze(cfg, true);
+      break;
+    case "sync-state":
+      await cmdSyncState(cfg);
       break;
     case "migrate-backup":
       await cmdMigrateBackup(cfg);

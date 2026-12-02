@@ -9,7 +9,15 @@ import { FROZEN_FILENAME } from "./frozen.ts";
 import { registerSecret } from "./log.ts";
 import { loadNetSpeeds, loadSpeedHistory, parseRate, type NetSpeeds, type SpeedHistory } from "./netspeed.ts";
 
-export type Command = "sync" | "list" | "verify" | "new" | "freeze" | "unfreeze" | "migrate-backup";
+export type Command =
+  | "sync"
+  | "list"
+  | "verify"
+  | "new"
+  | "freeze"
+  | "unfreeze"
+  | "sync-state"
+  | "migrate-backup";
 
 export interface Config {
   rootDir: string;
@@ -205,6 +213,7 @@ export function parseArgs(argv: string[]): Config {
       case "new":
       case "freeze":
       case "unfreeze":
+      case "sync-state":
       case "migrate-backup":
         if (!commandSet) {
           cfg.command = arg;
@@ -371,6 +380,8 @@ export function printHelp(): void {
            wiki/submodule、release 记录与落盘一致性
   freeze   冻结项目：之后 sync 不再访问它（连 API 都不调），备份原样保留
   unfreeze 解冻项目：恢复跟踪，下次 sync 继续更新
+  sync-state 扫描各项目 meta.json，把列表摘要同步进根目录状态库
+           backup-state.sqlite（启动/列表只读这个库；meta 仍是内容真相）
   migrate-backup 把根目录下已有的项目目录移入备份目录（默认 <根>/backup）
 
 支持的来源：

@@ -45,7 +45,8 @@ import { findProjectDirsAny, parseReposFile, readMeta } from "./meta.ts";
 import { isInside } from "./paths.ts";
 import { resolveBackupDir } from "./config.ts";
 import { parseOwnerRef, parseSource, sourceKey, sourceLabel, type SourceRef } from "./source.ts";
-import type { ProjectMeta, SourceKind, StageStatus } from "./types.ts";
+import { emptyStages, ensureState, statePath, StateStore, type StateRow } from "./state.ts";
+import type { FreezeStage, SourceKind } from "./types.ts";
 
 const TOOL_DIR = resolve(import.meta.dir, "..");
 const ROOT_DIR = resolve(TOOL_DIR, "..");
@@ -62,119 +63,26 @@ const TOKEN_LOADED = Boolean(TOKEN);
 
 // ---------------------------------------------------------------- 项目列表
 
-interface ProjectRow {
-  folder: string;
-  dir: string;
-  name: string;
-  /** sourceKey（<host>/<path> 小写），分组等持久化映射用它 */
-  key: string;
-  /** 分组名；null=未分组 */
-  group: string | null;
-  owner: string;
-  repo: string;
-  kind: SourceKind;
-  host: string;
-  pending: boolean;
-  code: {
-    status: StageStatus | "error";
-    head: string | null;
-    branches: number;
-    tags: number;
-    /** 历史回退/清空告警（最近一次） */
-    rewrite: { at: string; forced: number; deleted: number; refs: string[] } | null;
-  };
-  wiki: { status: StageStatus };
-  release: { status: StageStatus | "error"; count: number };
-  submodules: { status: StageStatus; count: number; failed: number };
-  lfs: { used: boolean; status: StageStatus };
-  flags: { gone: boolean; archived: boolean; fork: boolean; private: boolean };
-  /** GitHub 因 DMCA takedown 拒绝访问：仓库页/元数据可能仍在，但 git 拉取被 403 */
-  dmca: boolean;
-  /** 冻结记录；null=正常跟踪 */
-  frozen: { at: string; note: string | null } | null;
-  lastSyncAt: string | null;
-  sizeBytes: number;
-  errors: { stage: string; message: string }[];
+type ProjectRow = StateRow;
+
+/** 状态库按需打开：首次请求（或 db 缺失）时自动扫描重建，之后只读 db */
+let stateStore: StateStore | null = null;
+function getStateStore(): StateStore {
+  if (!stateStore) {
+    const started = Date.now();
+    stateStore = ensureState(ROOT_DIR, BACKUP_DIR, (done, total, label) => {
+      if (done === total || done % 50 === 0) {
+        console.log(`扫描状态库 ${done}/${total}${label ? ` ${label}` : ""}`);
+      }
+    });
+    console.log(
+      `状态库：${stateStore.count()} 个项目（${Date.now() - started}ms，${statePath(ROOT_DIR)}）`,
+    );
+  }
+  return stateStore;
 }
 
-/** 错误文本里带 takedown 说明即视为 DMCA 下架（GitHub 的 git 访问返回 403） */
-function isDmca(meta: ProjectMeta): boolean {
-  const text = [meta.code.error ?? "", ...meta.errors.map((e) => e.message)].join("\n");
-  return /dmca|takedown/i.test(text);
-}
 
-function emptyStages(): Pick<
-  ProjectRow,
-  "code" | "wiki" | "release" | "submodules" | "lfs" | "flags" | "dmca"
-> {
-  return {
-    code: { status: "none", head: null, branches: 0, tags: 0, rewrite: null },
-    wiki: { status: "none" },
-    release: { status: "none", count: 0 },
-    submodules: { status: "none", count: 0, failed: 0 },
-    lfs: { used: false, status: "none" },
-    flags: { gone: false, archived: false, fork: false, private: false },
-    dmca: false,
-  };
-}
-
-function metaSize(meta: ProjectMeta): number {
-  const code = (meta.code.sizePackKb ?? 0) * 1024 + (meta.wiki.sizePackKb ?? 0) * 1024;
-  const release = meta.release.items.reduce(
-    (sum, item) => sum + item.assets.reduce((s, a) => s + (a.localSize ?? 0), 0),
-    0,
-  );
-  return code + release;
-}
-
-function rowFromMeta(dir: string, meta: ProjectMeta, groups: GroupsFile): ProjectRow {
-  const key = sourceKey(meta.id);
-  return {
-    folder: basename(dir),
-    dir,
-    name: sourceLabel(meta.id),
-    key,
-    group: groupOf(groups, key),
-    owner: meta.id.owner,
-    repo: meta.id.repo,
-    kind: meta.id.kind,
-    host: meta.id.host,
-    pending: false,
-    code: {
-      status: meta.code.status,
-      head: meta.code.head ?? null,
-      branches: meta.code.branches ?? 0,
-      tags: meta.code.tags ?? 0,
-      rewrite: meta.code.rewrite
-        ? {
-            at: meta.code.rewrite.at,
-            forced: meta.code.rewrite.refs.filter((r) => r.forced).length,
-            deleted: meta.code.rewrite.refs.filter((r) => !r.forced).length,
-            refs: meta.code.rewrite.refs.slice(0, 8).map((r) => r.ref),
-          }
-        : null,
-    },
-    wiki: { status: meta.wiki.status },
-    release: { status: meta.release.status, count: meta.release.count },
-    submodules: {
-      status: meta.submodules.status,
-      count: meta.submodules.count,
-      failed: meta.submodules.failed.length,
-    },
-    lfs: { used: meta.code.lfs.used, status: meta.code.lfs.status },
-    flags: {
-      gone: meta.flags.gone,
-      archived: meta.flags.archived,
-      fork: meta.flags.fork,
-      private: meta.flags.private,
-    },
-    lastSyncAt: meta.timestamps.lastSyncAt ?? meta.code.lastSyncAt ?? null,
-    sizeBytes: metaSize(meta),
-    frozen: meta.frozen ? { at: meta.frozen.at, note: meta.frozen.note ?? null } : null,
-    errors: meta.errors.slice(-8).map((e) => ({ stage: e.stage, message: e.message })),
-    dmca: isDmca(meta),
-  };
-}
 
 function listProjects(): {
   projects: ProjectRow[];
@@ -185,44 +93,24 @@ function listProjects(): {
   groups: string[];
   groupsError: string | null;
 } {
-  const rows: ProjectRow[] = [];
-  const backed = new Set<string>();
+  const store = getStateStore();
   const { groups, error: groupsError } = loadGroupsSafe(ROOT_DIR);
   const { frozen } = loadFrozenSafe(ROOT_DIR);
 
-  for (const dir of findProjectDirsAny(ROOT_DIR, BACKUP_DIR)) {
-    let meta: ProjectMeta | null = null;
-    try {
-      meta = readMeta(dir);
-    } catch {
-      /* 下面按损坏处理 */
-    }
-    if (!meta) {
-      rows.push({
-        folder: basename(dir),
-        dir,
-        name: basename(dir),
-        key: `folder:${basename(dir)}`,
-        group: null,
-        owner: "",
-        repo: "",
-        kind: "github",
-        host: "github.com",
-        pending: false,
-        ...emptyStages(),
-        frozen: null,
-        lastSyncAt: null,
-        sizeBytes: 0,
-        errors: [{ stage: "meta", message: "meta.json 无法读取（可能损坏）" }],
-      });
-      continue;
-    }
-    backed.add(sourceKey(meta.id));
-    const row = rowFromMeta(dir, meta, groups);
-    // 待备份时冻结、后来手动备份出来的项目：meta 里没有 frozen，名单里还有
-    if (!row.frozen) row.frozen = frozen.items[row.key] ?? null;
-    rows.push(row);
-  }
+  const rows: ProjectRow[] = store.rows().map((row) => {
+    const listed = frozen.items[row.key];
+    return {
+      ...row,
+      group: groupOf(groups, row.key),
+      // 待备份时冻结、后来手动备份出来的项目：meta 里没有 frozen，名单里还有
+      frozen:
+        row.frozen ??
+        (listed
+          ? { at: listed.at, note: listed.note ?? null, stages: ["all"] as FreezeStage[] }
+          : null),
+    };
+  });
+  const backed = new Set(rows.map((r) => r.key));
 
   // repos.txt 里还没备份的条目：显示为「待备份」，方便一键补跑
   const pending: ProjectRow[] = [];
@@ -231,6 +119,7 @@ function listProjects(): {
     const key = sourceKey(t);
     if (backed.has(key) || seen.has(key)) continue;
     seen.add(key);
+    const listed = frozen.items[key];
     pending.push({
       folder: "",
       dir: "",
@@ -241,11 +130,18 @@ function listProjects(): {
       repo: t.repo,
       kind: t.kind,
       host: t.host,
+      path: t.path,
+      gitUrl: t.gitUrl,
       pending: true,
       ...emptyStages(),
-      frozen: frozen.items[key] ?? null,
+      frozen: listed
+        ? { at: listed.at, note: listed.note ?? null, stages: ["all"] as FreezeStage[] }
+        : null,
       lastSyncAt: null,
+      lastCheckedAt: null,
       sizeBytes: 0,
+      codeBytes: 0,
+      releaseBytes: 0,
       errors: [],
     });
   }
@@ -427,6 +323,8 @@ class LineSink {
 }
 
 function buildArgs(cmd: string, only: string[], groups: string[], opts: RunOptions): string[] {
+  // 状态同步只扫描本地 meta，不需要 --only/--group/阶段开关
+  if (cmd === "sync-state") return ["run", INDEX_TS, cmd];
   const args = ["run", INDEX_TS, cmd];
   if (only.length > 0) args.push("--only", only.join(","));
   if (groups.length > 0) args.push("--group", groups.join(","));
@@ -953,7 +851,9 @@ function parseRunQuery(
   url: URL,
 ): { cmd: string; only: string[]; groups: string[]; opts: RunOptions } | { error: string } {
   const cmd = url.searchParams.get("cmd") ?? "sync";
-  if (!["sync", "new", "verify", "freeze", "unfreeze"].includes(cmd)) return { error: `未知命令：${cmd}` };
+  if (!["sync", "new", "verify", "freeze", "unfreeze", "sync-state"].includes(cmd)) {
+    return { error: `未知命令：${cmd}` };
+  }
   const only = (url.searchParams.get("only") ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -1017,7 +917,7 @@ function handleRequest(req: Request): Response | Promise<Response> {
         : null,
       lastResult,
       // 前端据此判断服务端是否支持新按钮；旧进程没有该字段，刷新页面后会提示重启
-      features: { forceFreeze: true, orgExpand: true },
+      features: { forceFreeze: true, orgExpand: true, stateSync: true },
     });
   }
 
