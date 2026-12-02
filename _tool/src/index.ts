@@ -3,8 +3,8 @@
  * CLI 入口：sync / list / verify
  */
 
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs, printHelp, type Config } from "./config.ts";
 import {
   BudgetExceededError,
@@ -32,14 +32,16 @@ import {
   applyRepoInfo,
   defaultMeta,
   findProjectDirs,
+  findProjectDirsAny,
   freezeFingerprint,
   isFullyFrozen,
   isStageFrozen,
   metaPath,
   parseReposFile,
+  projectDirFor,
   readMeta,
   replaceReposEntry,
-  targetsFromScan,
+  targetsFromScanAny,
   writeMetaAsync,
 } from "./meta.ts";
 import { sanitizeSegment } from "./paths.ts";
@@ -147,7 +149,7 @@ function loadTargets(cfg: Config): Target[] {
     }
   };
 
-  for (const t of targetsFromScan(cfg.rootDir)) put(t);
+  for (const t of targetsFromScanAny(cfg.rootDir, cfg.backupDir)) put(t);
   for (const t of parseReposFile(cfg.reposFile)) put(t);
 
   const onlyKeys = new Set<string>();
@@ -242,7 +244,7 @@ async function syncOne(
     releaseBytes: 0,
   };
 
-  let projectDir = join(cfg.rootDir, sourceFolderName(target));
+  let projectDir = projectDirFor(cfg.rootDir, cfg.backupDir, sourceFolderName(target));
   let meta: ProjectMeta | null = existsSync(metaPath(projectDir)) ? readMeta(projectDir) : null;
 
   if (!meta && existsSync(projectDir) && readdirSync(projectDir).length > 0 && !cfg.force) {
@@ -272,7 +274,7 @@ async function syncOne(
       const canonicalOwner = repoInfo.owner.login;
       const canonicalName = repoInfo.name;
       const canonical = join(
-        cfg.rootDir,
+        dirname(projectDir),
         sourceFolderName({
           kind: "github",
           host: "github.com",
@@ -650,8 +652,8 @@ async function syncOne(
 async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   let targets = loadTargets(cfg);
   if (onlyNew) {
-    // “已备份” = 根目录下存在 meta.json（findProjectDirs 只收录这类目录）
-    const backed = new Set(targetsFromScan(cfg.rootDir).map((t) => sourceKey(t)));
+    // “已备份” = 备份目录（或旧布局根目录）下存在 meta.json
+    const backed = new Set(targetsFromScanAny(cfg.rootDir, cfg.backupDir).map((t) => sourceKey(t)));
     const total = targets.length;
     targets = targets.filter((t) => !backed.has(sourceKey(t)));
     if (total > 0) log.info(`候选 ${total} 个，已备份跳过 ${total - targets.length} 个，本次处理 ${targets.length} 个新项目`);
@@ -663,7 +665,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
   const frozenTargets: Target[] = [];
   const activeTargets: Target[] = [];
   for (const t of targets) {
-    const dir = join(cfg.rootDir, sourceFolderName(t));
+    const dir = projectDirFor(cfg.rootDir, cfg.backupDir, sourceFolderName(t));
     let m: ProjectMeta | null = null;
     try {
       if (existsSync(metaPath(dir))) m = readMeta(dir);
@@ -694,7 +696,7 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
     return;
   }
 
-  log.section(`开始同步 ${targets.length} 个项目 → ${cfg.rootDir}`);
+  log.section(`开始同步 ${targets.length} 个项目 → ${cfg.backupDir}`);
   const gh = new GitHub({ token: cfg.token, retries: cfg.retries });
   // 按目标下标预分配：并发完成顺序随机，汇总仍按原清单顺序输出
   const results: Array<SyncResult | null> = new Array(targets.length).fill(null);
@@ -755,6 +757,92 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
  * 冻结 / 解冻：只改本地 meta.json，不做任何网络请求。
  * 冻结只影响调度（sync 不再访问该项目），备份内容与 verify 都不受影响。
  */
+/** 移动一个项目目录：同盘直接 rename；跨盘先复制校验证再删源（失败保留源） */
+function moveProjectDir(src: string, dst: string): void {
+  try {
+    renameSync(src, dst);
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+  }
+
+  const tmp = `${dst}.migrating-${Date.now()}`;
+  try {
+    cpSync(src, tmp, { recursive: true, preserveTimestamps: true, errorOnExist: true, force: false });
+    if (!existsSync(metaPath(tmp))) throw new Error("复制后缺少 meta.json");
+    renameSync(tmp, dst);
+  } catch (err) {
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      /* 清理失败就保留现场，避免误删 */
+    }
+    throw err;
+  }
+  try {
+    rmSync(src, { recursive: true, force: true });
+  } catch (err) {
+    log.warn(
+      `源目录删除失败，请手动确认：${src}（${err instanceof Error ? err.message : String(err)}）`,
+    );
+  }
+}
+
+/** 把旧布局（根目录下）的项目目录移入备份目录；可重复执行，已迁移的跳过 */
+async function cmdMigrateBackup(cfg: Config): Promise<void> {
+  const rootDir = resolve(cfg.rootDir);
+  const backupDir = resolve(cfg.backupDir);
+  if (backupDir === rootDir) {
+    log.ok(`备份目录就是根目录（${rootDir}），无需迁移。`);
+    return;
+  }
+
+  const dirs = findProjectDirs(rootDir);
+  if (dirs.length === 0) {
+    log.ok("根目录下没有待迁移的项目目录。");
+    return;
+  }
+  log.section(`迁移 ${dirs.length} 个项目 → ${backupDir}`);
+  if (!cfg.dryRun) mkdirSync(backupDir, { recursive: true });
+
+  let moved = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const src of dirs) {
+    const name = basename(src);
+    const dst = join(backupDir, name);
+    if (existsSync(dst)) {
+      let same = false;
+      try {
+        const a = readMeta(src);
+        const b = readMeta(dst);
+        same = Boolean(a && b && sourceKey(a.id) === sourceKey(b.id));
+      } catch {
+        /* 读不了就按不同项目处理，不覆盖 */
+      }
+      skipped++;
+      if (!same) log.warn(`目标已存在同名目录，跳过：${name}`);
+      else log.info(`已迁移过，跳过：${name}`);
+      continue;
+    }
+    if (cfg.dryRun) {
+      moved++;
+      log.info(`[dry-run] ${name} → ${dst}`);
+      continue;
+    }
+    try {
+      moveProjectDir(src, dst);
+      moved++;
+      log.ok(`已迁移 ${name}`);
+    } catch (err) {
+      failed++;
+      log.error(`迁移失败 ${name}：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  log.section(`迁移完成：成功 ${moved}，跳过 ${skipped}，失败 ${failed}`);
+  if (failed > 0) process.exitCode = 1;
+}
+
 async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
   const onlyKeys = new Set(
     cfg.only.map((s) => parseSource(s)).filter((s) => s !== null).map((s) => sourceKey(s)),
@@ -772,7 +860,7 @@ async function cmdFreeze(cfg: Config, unfreeze = false): Promise<void> {
     return;
   }
 
-  const dirs = findProjectDirs(cfg.rootDir);
+  const dirs = findProjectDirsAny(cfg.rootDir, cfg.backupDir);
   const matched = new Set<string>();
   const backedKeys = new Set<string>();
   let changed = 0;
@@ -921,7 +1009,7 @@ function formatTime(iso: string | null | undefined): string {
 }
 
 async function cmdList(cfg: Config): Promise<void> {
-  const dirs = findProjectDirs(cfg.rootDir);
+  const dirs = findProjectDirsAny(cfg.rootDir, cfg.backupDir);
   if (dirs.length === 0) {
     log.info("还没有任何已备份项目。");
     return;
@@ -1190,7 +1278,7 @@ async function verifyRelease(
 }
 
 async function cmdVerify(cfg: Config): Promise<void> {
-  const dirs = findProjectDirs(cfg.rootDir);
+  const dirs = findProjectDirsAny(cfg.rootDir, cfg.backupDir);
   const { groups, error: groupsError } = loadGroupsSafe(cfg.rootDir);
   if (groupsError) log.warn(`分组配置读取失败，按未分组处理：${groupsError}`);
   const groupFilter = resolveGroupFilter(cfg, groups);
@@ -1308,7 +1396,7 @@ async function main(): Promise<void> {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   initLog(join(cfg.logDir, `${cfg.command}-${stamp}.log`));
   log.info(`日志：${join(cfg.logDir, `${cfg.command}-${stamp}.log`)}`);
-  log.info(`token：${cfg.token ? "已加载" : "未加载"}；根目录：${cfg.rootDir}`);
+  log.info(`token：${cfg.token ? "已加载" : "未加载"}；根目录：${cfg.rootDir}；备份目录：${cfg.backupDir}`);
 
   switch (cfg.command) {
     case "list":
@@ -1328,6 +1416,9 @@ async function main(): Promise<void> {
       break;
     case "unfreeze":
       await cmdFreeze(cfg, true);
+      break;
+    case "migrate-backup":
+      await cmdMigrateBackup(cfg);
       break;
   }
 }

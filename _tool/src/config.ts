@@ -9,10 +9,12 @@ import { FROZEN_FILENAME } from "./frozen.ts";
 import { registerSecret } from "./log.ts";
 import { loadNetSpeeds, loadSpeedHistory, parseRate, type NetSpeeds, type SpeedHistory } from "./netspeed.ts";
 
-export type Command = "sync" | "list" | "verify" | "new" | "freeze" | "unfreeze";
+export type Command = "sync" | "list" | "verify" | "new" | "freeze" | "unfreeze" | "migrate-backup";
 
 export interface Config {
   rootDir: string;
+  /** 项目备份目录（默认 <root>/backup；旧布局可指向根目录） */
+  backupDir: string;
   toolDir: string;
   reposFile: string;
   command: Command;
@@ -67,6 +69,11 @@ export interface Config {
 const TOOL_DIR = resolve(import.meta.dir, "..");
 /** 项目根：_tool 的上一级 */
 const DEFAULT_ROOT = resolve(TOOL_DIR, "..");
+
+/** 解析项目备份目录：显式参数按 rootDir 解析，否则默认 <root>/backup */
+export function resolveBackupDir(rootDir: string, explicit: string | null): string {
+  return explicit ? resolve(rootDir, explicit) : join(rootDir, "backup");
+}
 
 function intFlag(value: string | undefined, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER): number {
   const n = Number(value);
@@ -140,6 +147,7 @@ export function resolveToken(explicit: string | null, rootDir: string): string |
 export function parseArgs(argv: string[]): Config {
   const cfg: Config = {
     rootDir: DEFAULT_ROOT,
+    backupDir: join(DEFAULT_ROOT, "backup"),
     toolDir: TOOL_DIR,
     reposFile: join(DEFAULT_ROOT, "repos.txt"),
     command: "sync",
@@ -177,6 +185,7 @@ export function parseArgs(argv: string[]): Config {
 
   let explicitToken: string | null = null;
   let explicitRoot: string | null = null;
+  let explicitBackupDir: string | null = null;
   let explicitRepos: string | null = null;
   let explicitNetConfig: string | null = null;
   let commandSet = false;
@@ -196,10 +205,14 @@ export function parseArgs(argv: string[]): Config {
       case "new":
       case "freeze":
       case "unfreeze":
+      case "migrate-backup":
         if (!commandSet) {
           cfg.command = arg;
           commandSet = true;
         }
+        break;
+      case "--backup-dir":
+        explicitBackupDir = next();
         break;
       case "--repos":
         explicitRepos = next();
@@ -324,6 +337,7 @@ export function parseArgs(argv: string[]): Config {
   if (explicitRoot) {
     cfg.rootDir = resolve(explicitRoot);
   }
+  cfg.backupDir = resolveBackupDir(cfg.rootDir, explicitBackupDir);
   if (explicitRepos) {
     cfg.reposFile = resolve(cfg.rootDir, explicitRepos);
   } else if (explicitRoot) {
@@ -357,6 +371,7 @@ export function printHelp(): void {
            wiki/submodule、release 记录与落盘一致性
   freeze   冻结项目：之后 sync 不再访问它（连 API 都不调），备份原样保留
   unfreeze 解冻项目：恢复跟踪，下次 sync 继续更新
+  migrate-backup 把根目录下已有的项目目录移入备份目录（默认 <根>/backup）
 
 支持的来源：
   - GitHub：owner/repo、github.com/owner/repo、https://github.com/owner/repo
@@ -374,6 +389,8 @@ export function printHelp(): void {
                             与 --only 同时给出时取交集。分组配置见 <根>/groups.json
   --token <token>           直接指定 GitHub token（默认读 GH_TOKEN 环境变量 / GH_TOKEN.txt）
   --root <dir>              备份根目录，默认为 _tool 的上一级
+  --backup-dir <dir>        项目备份目录，默认 <根>/backup；可指向其他磁盘，
+                            相对路径按 <根> 解析（旧布局可设为根目录本身）
   --no-code                 跳过代码仓库
   --no-wiki                 跳过 wiki（仅 GitHub）
   --no-release              跳过 release（仅 GitHub）

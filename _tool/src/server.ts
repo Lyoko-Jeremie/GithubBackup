@@ -9,7 +9,7 @@
  *   3. 读写 repos.txt。
  * 因此 git / release / wiki 的核心代码一行未改，命令行用法照常有效。
  *
- * 用法：bun run src/server.ts [--no-open] [--port 39471]
+ * 用法：bun run src/server.ts [--no-open] [--port 39471] [--backup-dir <dir>]
  */
 
 import {
@@ -41,8 +41,9 @@ import {
 import { inspectGitHistory, type GitHistoryInfo } from "./git.ts";
 import { loadFrozenSafe } from "./frozen.ts";
 import { GitHub, type GhRepo } from "./github.ts";
-import { findProjectDirs, parseReposFile, readMeta } from "./meta.ts";
+import { findProjectDirsAny, parseReposFile, readMeta } from "./meta.ts";
 import { isInside } from "./paths.ts";
+import { resolveBackupDir } from "./config.ts";
 import { parseOwnerRef, parseSource, sourceKey, sourceLabel, type SourceRef } from "./source.ts";
 import type { ProjectMeta, SourceKind, StageStatus } from "./types.ts";
 
@@ -52,6 +53,8 @@ const UI_FILE = join(import.meta.dir, "ui.html");
 const INDEX_TS = join(TOOL_DIR, "src", "index.ts");
 const REPOS_FILE = join(ROOT_DIR, "repos.txt");
 const HOST = "127.0.0.1";
+/** 项目备份目录（默认 <根>/backup；可用 --backup-dir 指向其他磁盘） */
+const BACKUP_DIR = resolveBackupDir(ROOT_DIR, argValue("--backup-dir"));
 
 /** 启动时探测一次 token，避免每次列项目都去 spawn gh（gh auth token 有 5s 超时） */
 const TOKEN = resolveToken(null, ROOT_DIR);
@@ -176,6 +179,7 @@ function rowFromMeta(dir: string, meta: ProjectMeta, groups: GroupsFile): Projec
 function listProjects(): {
   projects: ProjectRow[];
   root: string;
+  backupDir: string;
   tokenLoaded: boolean;
   reposFile: string;
   groups: string[];
@@ -186,7 +190,7 @@ function listProjects(): {
   const { groups, error: groupsError } = loadGroupsSafe(ROOT_DIR);
   const { frozen } = loadFrozenSafe(ROOT_DIR);
 
-  for (const dir of findProjectDirs(ROOT_DIR)) {
+  for (const dir of findProjectDirsAny(ROOT_DIR, BACKUP_DIR)) {
     let meta: ProjectMeta | null = null;
     try {
       meta = readMeta(dir);
@@ -252,6 +256,7 @@ function listProjects(): {
   return {
     projects: [...pending, ...rows],
     root: ROOT_DIR,
+    backupDir: BACKUP_DIR,
     tokenLoaded: TOKEN_LOADED,
     reposFile: REPOS_FILE,
     groups: groupNames(groups),
@@ -699,7 +704,7 @@ async function planAddRepos(text: string, options: AddPlanOptions = {}): Promise
   const includeArchived = options.includeArchived !== false;
   const listed = new Set(parseReposFile(REPOS_FILE).map((t) => sourceKey(t)));
   const backed = new Set<string>();
-  for (const dir of findProjectDirs(ROOT_DIR)) {
+  for (const dir of findProjectDirsAny(ROOT_DIR, BACKUP_DIR)) {
     try {
       const meta = readMeta(dir);
       if (meta) backed.add(sourceKey(meta.id));
@@ -1150,7 +1155,7 @@ function handleRequest(req: Request): Response | Promise<Response> {
       const dirRaw = url.searchParams.get("dir") ?? "";
       if (!dirRaw) return json({ ok: false, error: "缺少 dir" }, 400);
       const dir = resolve(dirRaw);
-      if (!isInside(ROOT_DIR, dir)) return json({ ok: false, error: "只能查询备份根目录内的项目" }, 400);
+      if (!isInside(ROOT_DIR, dir) && !isInside(BACKUP_DIR, dir)) return json({ ok: false, error: "只能查询备份根目录内的项目" }, 400);
       if (!existsSync(join(dir, "meta.json"))) return json({ ok: false, error: "项目不存在" }, 404);
       const repoDir = join(dir, "code");
       if (!existsSync(repoDir)) return json({ ok: false, error: "该项目还没有代码备份（code 目录不存在）" }, 404);
@@ -1180,7 +1185,7 @@ function handleRequest(req: Request): Response | Promise<Response> {
     if (req.method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
     const target = url.searchParams.get("path") ?? "";
     if (!target) return json({ ok: false, error: "缺少 path" }, 400);
-    if (!isInside(ROOT_DIR, target)) return json({ ok: false, error: "只能读取备份根目录内的项目" }, 400);
+    if (!isInside(ROOT_DIR, target) && !isInside(BACKUP_DIR, target)) return json({ ok: false, error: "只能读取备份根目录内的项目" }, 400);
     if (!existsSync(target)) return json({ ok: false, error: "项目目录不存在" }, 404);
     try {
       if (!statSync(target).isDirectory()) return json({ ok: false, error: "不是目录" }, 400);
@@ -1202,7 +1207,7 @@ function handleRequest(req: Request): Response | Promise<Response> {
   if (path === "/api/open") {
     const target = url.searchParams.get("path") ?? "";
     if (!target || !existsSync(target)) return json({ ok: false, error: "路径不存在" }, 400);
-    if (!isInside(ROOT_DIR, target)) return json({ ok: false, error: "只能打开备份根目录内的路径" }, 400);
+    if (!isInside(ROOT_DIR, target) && !isInside(BACKUP_DIR, target)) return json({ ok: false, error: "只能打开备份根目录内的路径" }, 400);
     if (!statSync(target).isDirectory()) return json({ ok: false, error: "不是目录" }, 400);
     try {
       Bun.spawn(["explorer.exe", resolve(target)], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
@@ -1250,6 +1255,7 @@ for (let p = basePort; p < basePort + 5; p++) {
 const url = `http://${HOST}:${server!.port}`;
 console.log(`代码仓库备份控制台已启动：${url}`);
 console.log(`  根目录：${ROOT_DIR}`);
+console.log(`  备份目录：${BACKUP_DIR}`);
 console.log(`  token：${TOKEN_LOADED ? "已加载" : "未加载（匿名 API 限 60 次/小时）"}`);
 console.log("  按 Ctrl+C 结束服务（关闭窗口不影响已完成的备份）");
 

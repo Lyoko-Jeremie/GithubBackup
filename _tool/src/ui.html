@@ -453,6 +453,7 @@ const S = {
   /** 本次运行中出现过的项目（并发时不止一个） */
   activeNames: new Set(),
   root: "",
+  backupDir: "",
 };
 
 const UNGROUPED_LABEL = "未分组";
@@ -622,7 +623,9 @@ function renderTable() {
   const total = S.projects.reduce((s, p) => s + p.sizeBytes, 0);
   const shown = list.length !== S.projects.length ? "，显示 " + list.length + " 个" : "";
   $("summary").textContent = "共 " + S.projects.length + " 个（已备份 " + backed + (pending ? " / 待备份 " + pending : "") + "）" + shown;
-  $("foot").textContent = "占用 " + fmtBytes(total) + "　根目录 " + S.root;
+  $("foot").textContent =
+    "占用 " + fmtBytes(total) + "　根目录 " + S.root +
+    (S.backupDir && S.backupDir !== S.root ? "　备份目录 " + S.backupDir : "");
   const selectable = list.filter((p) => !p.frozen);
   $("checkAll").checked = selectable.length > 0 && selectable.every((p) => S.selected.has(p.name));
   updateButtons();
@@ -646,6 +649,7 @@ async function loadProjects() {
     const data = await r.json();
     S.projects = data.projects || [];
     S.root = data.root || "";
+    S.backupDir = data.backupDir || "";
     S.groups = data.groups || [];
     if (data.groupsError) appendLine("⚠ 分组配置读取失败：" + data.groupsError, "warn");
     renderGroupFilter();

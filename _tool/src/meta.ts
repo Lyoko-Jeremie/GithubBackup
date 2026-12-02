@@ -4,7 +4,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { GhRepo } from "./github.ts";
 import { hostFromGitUrl, parseSource, sourceKey } from "./source.ts";
 import type { FreezeFingerprint, ProjectMeta, Target } from "./types.ts";
@@ -171,8 +171,12 @@ export function findProjectDirs(rootDir: string): string[] {
 
 /** 从已备份目录恢复出目标列表 */
 export function targetsFromScan(rootDir: string): Target[] {
+  return targetsFromDirs(findProjectDirs(rootDir));
+}
+
+function targetsFromDirs(dirs: string[]): Target[] {
   const targets: Target[] = [];
-  for (const dir of findProjectDirs(rootDir)) {
+  for (const dir of dirs) {
     try {
       const meta = readMeta(dir);
       if (!meta) continue;
@@ -196,6 +200,39 @@ export function targetsFromScan(rootDir: string): Target[] {
     }
   }
   return targets;
+}
+
+/**
+ * 兼容新旧两种布局：新布局扫描 <root>/backup，旧布局项目仍在根目录。
+ * 两处同名项目以 backup 为准，去重后合并。
+ */
+export function findProjectDirsAny(rootDir: string, backupDir: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const dir of [...findProjectDirs(backupDir), ...findProjectDirs(rootDir)]) {
+    const name = basename(dir).toLowerCase();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    result.push(dir);
+  }
+  return result;
+}
+
+/** 合并新旧布局扫描出的目标 */
+export function targetsFromScanAny(rootDir: string, backupDir: string): Target[] {
+  return targetsFromDirs(findProjectDirsAny(rootDir, backupDir));
+}
+
+/**
+ * 某个项目的实际目录：优先 backup 中已存在的，其次旧布局根目录下的；
+ * 都没有则返回新布局路径（首次创建）。
+ */
+export function projectDirFor(rootDir: string, backupDir: string, folder: string): string {
+  const inBackup = join(backupDir, folder);
+  if (existsSync(metaPath(inBackup))) return inBackup;
+  const inRoot = join(rootDir, folder);
+  if (existsSync(metaPath(inRoot))) return inRoot;
+  return inBackup;
 }
 
 /**

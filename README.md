@@ -4,26 +4,29 @@
 
 ## 备份内容
 
-每个项目一个文件夹。GitHub 项目命名 `<作者>___<项目名>`；其他 git 主机带主机前缀 `<主机>___<路径各段>`，避免不同站点的同名仓库互相覆盖：
+每个项目一个文件夹，默认都放在根目录的 `backup/` 下（可用 `--backup-dir` 改到其他磁盘）。GitHub 项目命名 `<作者>___<项目名>`；其他 git 主机带主机前缀 `<主机>___<路径各段>`，避免不同站点的同名仓库互相覆盖：
 
 ```
 GithubBackup/
 ├── repos.txt                 # 输入清单（GitHub 写 owner/repo，其他源写 git URL）
 ├── _tool/                    # 脚本本体
-├── junegunn___fzf/           # GitHub 项目：code + wiki + release
-│   ├── meta.json             # 项目元数据 + 各阶段同步状态（脚本遍历依据）
-│   ├── code/                 # git 工作副本：全历史、全分支、全 tag、submodule、LFS
-│   ├── wiki/                 # <repo>.wiki.git；仓库没有 wiki 时不创建该目录
-│   └── release/
-│       ├── v0.60.0/          # 文件夹名 = 安全化后的 tag
-│       │   ├── fzf-0.60.0-linux_amd64.tar.gz
-│       │   └── ...
-│       └── _notes/           # 各 release 的说明文本
-├── git.tartarus.org___simon___putty/   # 非 GitHub 来源：只有 code
-│   ├── meta.json
-│   └── code/
+├── backup/                   # 项目备份目录（默认位置）
+│   ├── junegunn___fzf/       # GitHub 项目：code + wiki + release
+│   │   ├── meta.json         # 项目元数据 + 各阶段同步状态（脚本遍历依据）
+│   │   ├── code/             # git 工作副本：全历史、全分支、全 tag、submodule、LFS
+│   │   ├── wiki/             # <repo>.wiki.git；仓库没有 wiki 时不创建该目录
+│   │   └── release/
+│   │       ├── v0.60.0/      # 文件夹名 = 安全化后的 tag
+│   │       │   ├── fzf-0.60.0-linux_amd64.tar.gz
+│   │       │   └── ...
+│   │       └── _notes/       # 各 release 的说明文本
+│   └── git.tartarus.org___simon___putty/   # 非 GitHub 来源：只有 code
+│       ├── meta.json
+│       └── code/
 └── ...
 ```
+
+已有的旧布局（项目目录直接放在根目录）不需要手动搬：先 `bun run src/index.ts migrate-backup --dry-run` 预览，再去掉 `--dry-run` 执行一次，会把根目录下所有含 `meta.json` 的目录移入 `backup/`。代码同时兼容新旧布局，没迁移前仍能正常列出和更新。备份目录可用 `--backup-dir` 改到其他磁盘（如 `D:\GithubBackup`），`ui.bat` 也接受同样参数。
 
 ## 快速开始
 
@@ -62,7 +65,7 @@ Windows 下也可以直接双击根目录的 `sync.bat`、`new.bat`、`list.bat`
 
 注意：`chcp 65001` 之后 cmd 会按 UTF-8 解码脚本的后续行，GBK 中文在那里必然乱码（表现为一串方框）。所以脚本里的中文提示只能写在切换代码页之前，切到 65001 后只放 ASCII，或者干脆把提示交给程序自己输出。
 
-`new` 判定依据是根目录下是否存在该项目的 `meta.json`：已备份的跳过，只处理新增条目；如果 `repos.txt` 里没有新项目，它会直接提示并退出。`sync` 则是全量增量更新（已备份的也会 fetch 一遍）。
+`new` 判定依据是备份目录下是否存在该项目的 `meta.json`：已备份的跳过，只处理新增条目；如果 `repos.txt` 里没有新项目，它会直接提示并退出。`sync` 则是全量增量更新（已备份的也会 fetch 一遍）。
 
 ## 图形界面（可选）
 
@@ -118,7 +121,7 @@ git worktree add ../old-backup rescue
 
 ## 校验（verify）
 
-`verify` 遍历根目录下所有含 `meta.json` 的项目，逐项核对本地备份是否仍与记录一致：
+`verify` 遍历备份目录（以及旧布局的根目录）下所有含 `meta.json` 的项目，逐项核对本地备份是否仍与记录一致：
 
 | 对象 | 检查内容 |
 |---|---|
@@ -142,7 +145,7 @@ bun run src/index.ts unfreeze --only junegunn/fzf
 
 - 冻结的项目在 `sync`（含界面上的「同步全部 / 同步选中」）里被直接过滤掉：不 `git fetch`、不调 GitHub API、不查 release，不消耗 token 限流，也不会因为远程 404/改名在日志里反复报错；
 - 已备份项目的状态写在 `meta.json` 的 `frozen` 字段（冻结时间、备注、可选阶段、当时指纹）；`repos.txt` 里尚未备份的「待备份」条目没有 meta，冻结状态写在根目录的 `frozen.json`（`{"version":1,"items":{"github.com/owner/repo":{"at":"…","note":null}}}`），sync 同样跳过、不会 clone；
-- 备份目录、`refs/backup/` 保护的历史、release 资产全部原样保留；`verify` 仍然会校验已备份的冻结项目（冻结不是删除，只是不再更新）；状态不是删 `repos.txt` 的行——项目靠扫描根目录发现，删清单行不会让它消失；
+- 备份目录、`refs/backup/` 保护的历史、release 资产全部原样保留；`verify` 仍然会校验已备份的冻结项目（冻结不是删除，只是不再更新）；状态不是删 `repos.txt` 的行——项目靠扫描备份目录发现，删清单行不会让它消失；
 - `--only` 必填（或用 `--group` 指定一组）；已备份项目要求 `code.status = ok`，未完成的项目默认拒绝，加 `--allow-incomplete` 才放行，避免把半截备份冻成「永远不补」；待备份条目可以直接冻结（本来就没有内容可冻）；
 - `list` 中冻结项目带 `[冻结]` 标记（待备份条目不在 `list` 里）；界面里是紫色「已冻结」标签，不能勾选，行右侧按钮在「冻结 / 解冻」间切换——待备份行同样有这两个按钮（走与同步相同的单任务通道，不会与正在跑的任务并发写 `meta.json`）；
 - 冻结时顺手记录指纹（HEAD、代码大小、release 数量与总大小）。之后 `verify` 若发现本地备份与指纹不一致，会提示「冻结后备份发生变化」——通常意味着有人手工改过备份目录。
@@ -166,7 +169,7 @@ bun run src/index.ts freeze --group 旧项目 --reason "已归档"
 
 ## meta.json
 
-`meta.json` 是每个项目的唯一真相，`sync` 会自动遍历根目录下所有含它的文件夹。主要字段：
+`meta.json` 是每个项目的唯一真相，`sync` 会自动遍历备份目录下所有含它的文件夹。主要字段：
 
 ```jsonc
 {
