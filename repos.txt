@@ -306,3 +306,5 @@ warpGTAIV/VIctory-8GB
 kc01-8/VIctoryNVIDIALINUX
 Belobug/VIctory-Belobug-AMD
 lynxnathan/rdna2-spirv
+cjh0613/tencent-sensitive-words
+fwwdn/sensitive-stop-words

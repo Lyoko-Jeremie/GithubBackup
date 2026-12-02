@@ -277,6 +277,9 @@
     "github.com/kc01-8/victorynvidialinux": "GTA6",
     "github.com/belobug/victory-belobug-amd": "GTA6",
     "github.com/lynxnathan/rdna2-spirv": "GTA6",
-    "github.com/openragee/openrage": "GTA6"
+    "github.com/openragee/openrage": "GTA6",
+    "github.com/cjh0613/tencent-sensitive-words": "StopWord",
+    "github.com/fwwdn/sensitive-stop-words": "StopWord",
+    "github.com/57ing/sensitive-word": "StopWord"
   }
 }
