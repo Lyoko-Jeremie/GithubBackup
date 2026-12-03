@@ -11,7 +11,7 @@
  *    index 与对象库保持完整，只跳过无法落盘的文件。
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { log, StreamWriter } from "./log.ts";
 import { parseTransferSpeed, recordTransferSpeed } from "./netspeed.ts";
@@ -302,6 +302,8 @@ export interface FetchOptions extends GitOptions {
   partial?: "auto" | "on" | "off";
   /** 初次 deepen 的提交步长，默认 200 */
   deepenStep?: number;
+  /** deepenStep 是否来自用户显式指定（--deepen）：否则只作为首次运行的起点，已有进度沿用保存的步长 */
+  deepenStepExplicit?: boolean;
   /** blob:limit 分档序列，默认 FILTER_LIMITS；由调用方按预期网络速率选择 */
   filterLimits?: string[];
   /** 测速历史文件；与 host 同时提供时记录每段实际传输速度 */
@@ -310,6 +312,8 @@ export interface FetchOptions extends GitOptions {
   host?: string;
   /** 是否记录传输速度（本地 file:// 应设为 false） */
   recordSpeed?: boolean;
+  /** 是否使用渐进式拉取（分批 deepen + 按 blob 分档）；false 时一次性全量拉取（--no-progressive） */
+  progressive?: boolean;
 }
 
 // ---------------- 渐进式拉取：把一次大传输拆成多次可重试的小段 ----------------
@@ -320,6 +324,15 @@ const HEAD_REFSPEC = "+refs/heads/*:refs/remotes/origin/*";
 const DEFAULT_STEP = 200;
 const MIN_STEP = 10;
 const MAX_STEP = 2000;
+/**
+ * 单次 deepen 覆盖的分支数。
+ * 超大仓库（如 llvm-project 有 50+ 分支）一次性 deepen 全部分支会生成超大 pack，
+ * 弱网/长连接下极易被服务端断流（curl 56）或本地 index-pack 失败；
+ * 按批切分把单包压小，失败只影响一批。
+ */
+const DEEPEN_BATCH = 12;
+/** 同一段连续失败多少次后放弃本次运行（fetchPhase 内部已重试过，这里防无限转圈） */
+const MAX_PHASE_FAILURES = 6;
 
 interface SyncState {
   version: number;
@@ -332,6 +345,8 @@ interface SyncState {
   limits: string[];
   /** 是否使用 partial clone filter */
   filter: boolean;
+  /** 结构阶段本轮已完成的 deepen 批次下标；中断后从下一批继续 */
+  batchIndex?: number;
   updatedAt: string;
 }
 
@@ -354,6 +369,8 @@ async function readSyncState(repoDir: string): Promise<SyncState | null> {
       limitIndex: typeof raw.limitIndex === "number" ? raw.limitIndex : 0,
       limits,
       filter: raw.filter !== false,
+      batchIndex:
+        typeof raw.batchIndex === "number" && raw.batchIndex >= 0 ? Math.floor(raw.batchIndex) : 0,
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
     };
   } catch {
@@ -402,6 +419,65 @@ function permanentError(text: string): boolean {
   );
 }
 
+/**
+ * 是否是与「单段 pack 太大」相关的错误。
+ * 这类错误减小 deepen 步长确实有帮助；而 TLS/域名解析/连接被重置等瞬时故障
+ * 与步长无关，减步长只会让超大仓库永远爬不完。
+ */
+function oversizeError(text: string): boolean {
+  return /index-pack|bad pack header|early EOF|unexpected eof|RPC failed|curl 56|pack too large|remote end hung up|timed out|fetch-pack: invalid/i.test(
+    text,
+  );
+}
+
+/** 清理被强杀留下的临时 pack（只删 30 分钟前的，正在写的不会被误删） */
+function cleanupTmpPacks(repoDir: string): void {
+  const dir = join(repoDir, ".git", "objects", "pack");
+  if (!existsSync(dir)) return;
+  const cutoff = Date.now() - 30 * 60_000;
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith("tmp_pack_")) continue;
+    const file = join(dir, name);
+    try {
+      if (statSync(file).mtimeMs > cutoff) continue;
+      rmSync(file, { force: true });
+      log.info(`清理中断残留的临时 pack：${name}`);
+    } catch {
+      /* 被占用时忽略，下次再清 */
+    }
+  }
+}
+
+/**
+ * 远程仍存在的分支对应的 refspec 列表（用于分批 deepen）。
+ * 必须用 ls-remote 取真实的远程分支：本地 refs/remotes 会保留已删除分支（不 prune），
+ * 若把已删除分支的 refspec 交给 fetch，整批都会因 "couldn't find remote ref" 失败。
+ * ls-remote 不可用时返回空数组，调用方回退到通配符 refspec。
+ */
+async function listBranchRefspecs(
+  repoDir: string,
+  token: string | null,
+  tokenHosts?: string[],
+): Promise<string[]> {
+  const r = await git(["ls-remote", "--heads", "origin"], { cwd: repoDir, token, tokenHosts });
+  if (r.code !== 0) return [];
+  const names: string[] = [];
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const ref = line.slice(tab + 1).trim();
+    if (ref.startsWith("refs/heads/")) names.push(ref.slice("refs/heads/".length));
+  }
+  return [...new Set(names)].map((name) => `+refs/heads/${name}:refs/remotes/origin/${name}`);
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  if (items.length === 0) return [];
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
 async function enableFilterConfig(repoDir: string): Promise<void> {
   await git(["config", "remote.origin.promisor", "true"], { cwd: repoDir });
   await git(["config", "remote.origin.partialclonefilter", "blob:none"], { cwd: repoDir });
@@ -430,17 +506,18 @@ async function fetchPhase(
   args: string[],
   ctx: ProgressiveContext,
   what: string,
+  noBudget = false,
 ): Promise<GitResult> {
   let attempt = 0;
   let delay = 2000;
   for (;;) {
-    if (ctx.deadline > 0 && Date.now() >= ctx.deadline) {
+    if (!noBudget && ctx.deadline > 0 && Date.now() >= ctx.deadline) {
       log.info("已到本次时间预算，保存进度后退出（当前段不会被打断）");
       throw new BudgetExceededError();
     }
     // 预算只决定是否「启动新段」；已启动的段让它跑完，否则弱网下永远卡在同一段。
     // 额外宽限 10 分钟，真正假死由 http.lowSpeedLimit/lowSpeedTime 处理。
-    const timeoutMs = ctx.deadline > 0 ? Math.max(60_000, ctx.deadline - Date.now() + 600_000) : undefined;
+    const timeoutMs = noBudget ? undefined : ctx.deadline > 0 ? Math.max(60_000, ctx.deadline - Date.now() + 600_000) : undefined;
     const r = await git(["fetch", ...args], {
       cwd: repoDir,
       token: ctx.token,
@@ -486,8 +563,8 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
   const speedFile = opts.speedHistoryFile;
   const speedHost = opts.host;
   const recordSpeed = opts.recordSpeed !== false && Boolean(speedFile) && Boolean(speedHost);
-  const fetchAndNote = async (args: string[], what: string): Promise<GitResult> => {
-    const r = await fetchPhase(repoDir, args, ctx, what);
+  const fetchAndNote = async (args: string[], what: string, noBudget = false): Promise<GitResult> => {
+    const r = await fetchPhase(repoDir, args, ctx, what, noBudget);
     if (recordSpeed && r.code === 0) {
       const sample = parseTransferSpeed(`${r.stderr}\n${r.stdout}`);
       if (sample) await recordTransferSpeed(speedFile!, speedHost!, sample.bps, sample.bytes);
@@ -496,6 +573,8 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
   };
 
   const hasRefs = await hasRemoteRefs(repoDir);
+  // 被强杀/断网时 git 会留下 tmp_pack_*，既占空间又可能干扰后续 fetch；先清掉陈旧的
+  cleanupTmpPacks(repoDir);
   // 空仓库（远程没有任何 refs）：git fetch 会静默 exit 1，重试也不会成功。
   // 只在本地区间为空时多探一次 ls-remote，正常仓库不增加额外请求。
   if (!hasRefs) {
@@ -519,11 +598,61 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
     limitIndex: 0,
     limits,
     filter: mode !== "off",
+    batchIndex: 0,
     updatedAt: new Date().toISOString(),
   };
   // 结构阶段可以按最新配置更新档位；内容阶段保持原序列
   if (state.phase !== "content" || state.limits.length === 0) state.limits = limits;
-  if (opts.deepenStep && state.phase === "structure") state.step = opts.deepenStep;
+  // 步长只在首次运行或用户显式 --deepen 时按网络假设设定；已有进度沿用保存值，
+  // 否则每次运行都会把上次翻倍的成果打回小步长，永远爬不上去。
+  if (opts.deepenStep && state.phase === "structure" && (!saved || opts.deepenStepExplicit)) {
+    state.step = opts.deepenStep;
+  }
+
+  // ---- 临时关闭渐进式（--no-progressive）：一次性全量拉取 ----
+  // 不做分批 deepen、不按 blob 分档。单次大传输中途无法停，因此时间预算不生效；
+  // 弱网下可能断流，失败由 git 自身重试（或下次运行重新拉）。
+  if (opts.progressive === false) {
+    log.info(
+      `一次性全量拉取（已关闭渐进式${shallow ? "，解除浅克隆" : ""}${promisor ? "，补全全部 blob" : ""}；本次不受时间预算限制）…`,
+    );
+    if (shallow) {
+      const r = await fetchAndNote(
+        ["--unshallow", "--tags", "--force", "--progress", "origin", HEAD_REFSPEC],
+        "解除浅克隆",
+        true,
+      );
+      assertOk(r, "git fetch --unshallow");
+    }
+    if (promisor) {
+      const r = await fetchAndNote(
+        ["--refetch", "--no-filter", "--tags", "--force", "--progress", "origin", HEAD_REFSPEC],
+        "补全全部 blob",
+        true,
+      );
+      assertOk(r, "git fetch --refetch");
+    }
+    if (!shallow && !promisor) {
+      const r = await fetchAndNote(
+        ["--tags", "--force", "--progress", "origin", HEAD_REFSPEC],
+        "全量更新仓库",
+        true,
+      );
+      assertOk(r, "git fetch");
+    }
+    // 标记完成：之后恢复渐进式也走增量更新，而不是重新分档
+    await writeSyncState(repoDir, {
+      version: 1,
+      phase: "done",
+      step: DEFAULT_STEP,
+      limitIndex: 0,
+      limits,
+      filter: false,
+      batchIndex: 0,
+      updatedAt: new Date().toISOString(),
+    });
+    return;
+  }
 
   // ---- 已完整（或 partial 已补完）：只做一次增量 fetch ----
   if (hasRefs && !shallow && state.phase === "done") {
@@ -560,33 +689,91 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
       if (state.filter) await enableFilterConfig(repoDir);
     }
 
+    // 分批加深：大仓库一次 deepen 全部 50+ 分支会生成超大 pack，极易断流；
+    // 按 DEEPEN_BATCH 切分后单包更小，失败也只影响一批。batchIndex 记录本轮断点。
+    let lastCommits = await countCommits(repoDir);
+    let noProgressRounds = 0;
+    let phaseFailures = 0;
+    // ls-remote 失败时沿用上次成功拿到的分支列表，避免退化成一次性 deepen 全部分支
+    let cachedRefspecs: string[] = [];
+
     while (await isShallowRepo(repoDir)) {
       const step = Math.max(MIN_STEP, Math.min(MAX_STEP, state.step));
-      log.info(`阶段 1/2：加深历史（deepen=${step}）…`);
       const filterArgs = state.filter ? ["--filter=blob:none"] : [];
-      const r = await fetchAndNote(
-        [`--deepen=${step}`, "--no-tags", ...filterArgs, "origin", HEAD_REFSPEC],
-        "加深历史",
-      );
-      if (r.code !== 0) {
-        const next = Math.max(MIN_STEP, Math.floor(step / 2));
-        if (next >= step) {
-          assertOk(r, "git fetch --deepen");
+      const listed = await listBranchRefspecs(repoDir, ctx.token, opts.tokenHosts);
+      if (listed.length > 0) cachedRefspecs = listed;
+      const batches = chunkArray(cachedRefspecs.length > 0 ? cachedRefspecs : [HEAD_REFSPEC], DEEPEN_BATCH);
+      const startBatch = Math.min(Math.max(0, state.batchIndex ?? 0), batches.length - 1);
+      let roundOk = true;
+
+      for (let bi = startBatch; bi < batches.length; bi++) {
+        log.info(
+          `阶段 1/2：加深历史（deepen=${step}` +
+            (batches.length > 1 ? `，批次 ${bi + 1}/${batches.length}` : "") +
+            `）…`,
+        );
+        const r = await fetchAndNote(
+          [`--deepen=${step}`, "--no-tags", ...filterArgs, "origin", ...batches[bi]],
+          "加深历史",
+        );
+        if (r.code !== 0) {
+          roundOk = false;
+          const detail = `${r.stderr}\n${r.stdout}`;
+          if (permanentError(detail)) assertOk(r, "git fetch --deepen");
+          phaseFailures++;
+          const next = Math.max(MIN_STEP, Math.floor(step / 2));
+          if (oversizeError(detail) && next < step) {
+            // 单段 pack 太大：缩小步长有效，整轮从第一批重来以对齐各分支深度
+            log.warn(`deepen=${step} 单段过大/被断流，步长降为 ${next} 后重试`);
+            state.step = next;
+            state.batchIndex = 0;
+            await writeSyncState(repoDir, state);
+          } else if (phaseFailures >= MAX_PHASE_FAILURES) {
+            // 与步长无关的故障（TLS/断网/exit 58 等）反复出现：结束本次，保留进度
+            assertOk(r, "git fetch --deepen");
+          } else {
+            log.warn(
+              `deepen=${step} 失败（exit ${r.code}），保持步长重试（本段累计 ${phaseFailures}/${MAX_PHASE_FAILURES}）`,
+            );
+            state.batchIndex = bi;
+            await writeSyncState(repoDir, state);
+            await sleep(2000);
+          }
           break;
         }
-        log.warn(`deepen=${step} 连续失败，步长降为 ${next} 再试`);
-        state.step = next;
+        phaseFailures = 0;
+        // 成功一批即记断点：即使进程被杀，下次也从下一批接着加深
+        state.batchIndex = bi + 1 >= batches.length ? 0 : bi + 1;
         await writeSyncState(repoDir, state);
-        continue;
+        if (state.filter && filterUnsupported(r.stderr + r.stdout)) {
+          log.warn("服务器忽略 filter（加深历史环节），后续按完整对象拉取");
+          state.filter = false;
+          await disableFilterConfig(repoDir);
+        }
       }
-      if (state.filter && filterUnsupported(r.stderr + r.stdout)) {
-        log.warn("服务器忽略 filter（加深历史环节），后续按完整对象拉取");
-        state.filter = false;
-        await disableFilterConfig(repoDir);
-      }
-      state.step = Math.min(MAX_STEP, Math.max(MIN_STEP, step * 2));
-      await writeSyncState(repoDir, state);
+
+      if (!roundOk) continue;
+
+      // 整轮完成：提交数有增长才翻倍步长；连续无增长则收敛并最终报错，避免无限转圈
       const n = await countCommits(repoDir);
+      if (n > lastCommits) {
+        lastCommits = n;
+        noProgressRounds = 0;
+        state.step = Math.min(MAX_STEP, Math.max(MIN_STEP, step * 2));
+      } else {
+        noProgressRounds++;
+        if (noProgressRounds >= MAX_PHASE_FAILURES) {
+          throw new Error(
+            `连续 ${noProgressRounds} 轮 deepen 没有新增提交（已拉取 ${n} 个，仍为浅克隆）；` +
+              `可能是网络持续异常，进度已保存，下次运行会从断点继续`,
+          );
+        }
+        state.step = Math.max(MIN_STEP, Math.floor(step / 2));
+        log.warn(`本轮 deepen 没有新增提交（连续 ${noProgressRounds} 次），步长降为 ${state.step}`);
+      }
+      state.batchIndex = 0;
+      await writeSyncState(repoDir, state);
+
       if (await isShallowRepo(repoDir)) {
         log.info(`已拉取 ${n} 个提交，仍为浅仓库；下一段步长 ${state.step}`);
       } else {

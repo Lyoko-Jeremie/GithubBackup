@@ -257,6 +257,24 @@ function migrateIdentityKeys(rootDir: string, fromKey: string, toKey: string): v
   }
 }
 
+/**
+ * 判断缺少 meta.json 的非空项目目录，是否是当前仓库「上次被中断的半成品」。
+ * 场景：llvm-project 这类超大仓库，clone/渐进式拉取跑到一半被杀，meta 还没写出；
+ * 下次同步若只认 meta，就会被「目录已存在但缺少 meta.json」永久挡住。
+ * 这里用 code/.git 的 origin 与本仓库源标识比对，一致才允许接管（不会误吞别的仓库）。
+ */
+async function isSameRepoPartialDir(projectDir: string, target: Target): Promise<boolean> {
+  const codeDir = join(projectDir, "code");
+  const codeEntries = existsSync(codeDir) ? readdirSync(codeDir) : [];
+  // clone 刚建完空目录就被中断：code/ 里什么都没有
+  if (codeEntries.length === 0) return true;
+  if (!existsSync(join(codeDir, ".git"))) return false;
+  const r = await git(["remote", "get-url", "origin"], { cwd: codeDir });
+  if (r.code !== 0) return false;
+  const parsed = parseSource(r.stdout.trim());
+  return parsed !== null && sourceKey(parsed) === sourceKey(target);
+}
+
 async function syncOne(
   cfg: Config,
   gh: GitHub,
@@ -278,7 +296,11 @@ async function syncOne(
   let meta: ProjectMeta | null = existsSync(metaPath(projectDir)) ? readMeta(projectDir) : null;
 
   if (!meta && existsSync(projectDir) && readdirSync(projectDir).length > 0 && !cfg.force) {
-    throw new Error(`目录已存在但缺少 meta.json：${projectDir}（确认接管请加 --force）`);
+    if (await isSameRepoPartialDir(projectDir, target)) {
+      log.warn(`检测到上次中断的备份目录（origin 与当前仓库一致），自动接管继续：${projectDir}`);
+    } else {
+      throw new Error(`目录已存在但缺少 meta.json：${projectDir}（确认接管请加 --force）`);
+    }
   }
 
   // 整仓冻结：在调用任何远程接口之前返回，连 GitHub API 都不碰
@@ -452,6 +474,8 @@ async function syncOne(
         budgetMs,
         partial: cfg.partial,
         deepenStep,
+        deepenStepExplicit: typeof cfg.deepenStep === "number",
+        progressive: cfg.progressive,
         filterLimits: plan.filterLimits,
         retries: cfg.retries,
         speedHistoryFile: cfg.speedHistoryFile,
@@ -603,6 +627,8 @@ async function syncOne(
         budgetMs: cfg.timeBudgetSec > 0 ? cfg.timeBudgetSec * 1000 : 0,
         partial: cfg.partial,
         deepenStep,
+        deepenStepExplicit: typeof cfg.deepenStep === "number",
+        progressive: cfg.progressive,
         filterLimits: plan.filterLimits,
         retries: cfg.retries,
         speedHistoryFile: cfg.speedHistoryFile,
@@ -677,11 +703,17 @@ async function syncOne(
   const bytes = computeBytes(meta);
   result.codeBytes = bytes.code;
   result.releaseBytes = bytes.release;
+  // 只完成了部分阶段（如弱网渐进式拉取未补完、wiki 部分失败）不能被当成 ok，
+  // 否则界面上看不出「还要再跑」。
+  const anyPartial =
+    meta.code.status === "partial" || meta.wiki.status === "partial" || meta.release.status === "partial";
   result.status =
     errors.length === 0
       ? meta.code.status === "empty"
         ? "empty"
-        : "ok"
+        : anyPartial
+          ? "partial"
+          : "ok"
       : meta.code.status === "error" || meta.release.status === "error"
         ? "error"
         : "partial";
@@ -765,6 +797,12 @@ async function cmdSync(cfg: Config, onlyNew = false): Promise<void> {
         else if (r.status === "gone") log.warn("已不可访问");
         else if (r.status === "frozen") log.info("已冻结，跳过");
         else if (r.status === "skipped") log.info("重复条目（仓库已改名），跳过");
+        else if (r.status === "partial")
+          log.warn(
+            r.messages.length > 0
+              ? `部分完成（${r.messages.length} 个问题）：${r.messages[0]}`
+              : "部分完成，进度已保存；再次运行会从断点继续",
+          );
         else log.warn(`完成但有 ${r.messages.length} 个问题`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

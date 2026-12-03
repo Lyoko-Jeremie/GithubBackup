@@ -301,6 +301,7 @@
     <label><input type="checkbox" id="optRelease" checked>release</label>
     <label><input type="checkbox" id="optLfs" checked>LFS</label>
     <label><input type="checkbox" id="optDeep">深度校验</label>
+    <label title="默认开启：弱网下分批 deepen、按 blob 大小分档补内容，可中断续跑；取消勾选则一次性全量拉取（弱网易断流，且时间预算不生效）"><input type="checkbox" id="optProgressive" checked>渐进式拉取</label>
     <label title="目录已存在但没有 meta.json 时强制接管；目录里若放着别的数据会一并接管，慎用"><input type="checkbox" id="optForce">强制接管</label>
     <label title="同时同步/校验的项目数（1~8）">并发 <input type="number" id="optConcurrency" min="1" max="8" step="1" value="8"></label>
   </div>
@@ -781,6 +782,7 @@ function currentOptions() {
     hash: true,
     deep: $("optDeep").checked,
     force: $("optForce").checked,
+    progressive: $("optProgressive").checked,
     concurrency: Number.isInteger(conc) && conc >= 1 && conc <= 8 ? conc : 8,
   };
 }
@@ -885,6 +887,7 @@ async function run(cmd, only, groups, extra) {
   q.set("hash", "1");
   q.set("deep", opts.deep ? "1" : "0");
   q.set("force", opts.force ? "1" : "0");
+  q.set("progressive", opts.progressive ? "1" : "0");
   if (extra && extra.allowIncomplete) q.set("allowIncomplete", "1");
   q.set("concurrency", String(opts.concurrency));
 

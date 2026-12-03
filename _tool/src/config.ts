@@ -67,6 +67,8 @@ export interface Config {
   retries: number;
   dryRun: boolean;
   force: boolean;
+  /** 是否使用渐进式拉取（分批 deepen + 按 blob 分档）；--no-progressive 临时关闭 */
+  progressive: boolean;
   /** freeze 时写入 meta 的备注（原因/来源） */
   freezeNote: string | null;
   /** freeze 时允许封存尚未同步完整的项目 */
@@ -186,6 +188,7 @@ export function parseArgs(argv: string[]): Config {
     retries: 3,
     dryRun: false,
     force: false,
+    progressive: true,
     freezeNote: null,
     allowIncomplete: false,
     logDir: join(TOOL_DIR, "logs"),
@@ -319,6 +322,9 @@ export function parseArgs(argv: string[]): Config {
       case "--force":
         cfg.force = true;
         break;
+      case "--no-progressive":
+        cfg.progressive = false;
+        break;
       case "--reason":
         cfg.freezeNote = next();
         break;
@@ -424,6 +430,7 @@ export function printHelp(): void {
   --retries <n>             网络重试次数，默认 3
   --dry-run                 只打印计划，不做修改
   --force                   目录已存在但无 meta.json 时强制接管
+  --no-progressive          临时关闭渐进式拉取（一次性全量拉取，时间预算不生效）
   --reason <文本>           freeze 时写入 meta 的备注（冻结原因，可省略）
   --allow-incomplete        freeze 时允许封存尚未同步完整的项目（默认拒绝）
   -h, --help                显示帮助

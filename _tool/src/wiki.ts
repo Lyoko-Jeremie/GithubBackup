@@ -19,6 +19,8 @@ export interface WikiSyncOptions {
   budgetMs?: number;
   partial?: "auto" | "on" | "off";
   deepenStep?: number;
+  deepenStepExplicit?: boolean;
+  progressive?: boolean;
   filterLimits?: string[];
   retries?: number;
   speedHistoryFile?: string;
@@ -93,6 +95,8 @@ export async function syncWiki(opts: WikiSyncOptions): Promise<WikiRecord> {
         budgetMs: opts.budgetMs,
         partial: opts.partial,
         deepenStep: opts.deepenStep,
+        deepenStepExplicit: opts.deepenStepExplicit,
+        progressive: opts.progressive,
         filterLimits: opts.filterLimits,
         retries: opts.retries,
         speedHistoryFile: opts.speedHistoryFile,
@@ -111,6 +115,8 @@ export async function syncWiki(opts: WikiSyncOptions): Promise<WikiRecord> {
         budgetMs: opts.budgetMs,
         partial: opts.partial,
         deepenStep: opts.deepenStep,
+        deepenStepExplicit: opts.deepenStepExplicit,
+        progressive: opts.progressive,
         filterLimits: opts.filterLimits,
         retries: opts.retries,
         speedHistoryFile: opts.speedHistoryFile,

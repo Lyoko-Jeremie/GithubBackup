@@ -178,6 +178,8 @@ interface RunOptions {
   deep: boolean;
   /** 目录已存在但没有 meta.json 时强制接管 */
   force: boolean;
+  /** 是否使用渐进式拉取（分批 deepen + 按 blob 分档） */
+  progressive: boolean;
   /** freeze 时允许封存尚未同步完整的项目（--allow-incomplete） */
   allowIncomplete: boolean;
   /** 项目级并发（1~8） */
@@ -341,8 +343,9 @@ function buildArgs(cmd: string, only: string[], groups: string[], opts: RunOptio
     if (cmd === "verify") {
       if (!opts.hash) args.push("--no-hash");
       if (opts.deep) args.push("--deep");
-    } else if (opts.force) {
-      args.push("--force");
+    } else {
+      if (opts.force) args.push("--force");
+      if (!opts.progressive) args.push("--no-progressive");
     }
   }
   // 界面的「并发」只对项目级生效；资产并发沿用 CLI 默认值
@@ -883,6 +886,7 @@ function parseRunQuery(
     hash: flag("hash", true),
     deep: flag("deep", false),
     force: flag("force", false),
+    progressive: flag("progressive", true),
     allowIncomplete: flag("allowIncomplete", false),
     concurrency,
   };

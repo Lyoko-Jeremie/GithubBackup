@@ -241,6 +241,8 @@ bun run src/index.ts sync --help
 --concurrency <n>        项目级并发，默认 2（1~8）
 --asset-concurrency <n>  release 资产并发，默认 4（1~16）
 --force                  目录已存在但没有 meta.json 时强制接管
+--no-progressive         临时关闭渐进式拉取：不做分批 deepen、不按 blob 分档，
+                         一次性全量拉取（弱网易断流，且 --time-budget 不生效）
 --reason <text>          freeze 时记录备注（原因）
 --allow-incomplete       freeze 时允许冻结尚未备份完成的项目
 --dry-run                只打印计划
