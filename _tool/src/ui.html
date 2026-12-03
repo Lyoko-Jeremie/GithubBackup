@@ -321,6 +321,10 @@
       <b>项目</b>
       <span id="summary">加载中…</span>
       <select id="groupFilter" title="按分组筛选列表；运行按钮也会只处理筛选出的组"></select>
+      <select id="statusFilter" title="按状态筛选列表（只影响显示，不影响同步范围；重试可勾选后点「同步选中」）">
+        <option value="">全部状态</option>
+        <option value="error">只看错误（未冻结）</option>
+      </select>
       <div class="spacer"></div>
       <button id="btnGroup" class="sm" disabled>设置分组</button>
       <button id="btnStateSync" class="sm" title="把各项目 meta.json 的摘要同步进根目录状态库（列表与实际不一致时用）">同步状态</button>
@@ -450,6 +454,8 @@ const S = {
   folded: new Set(),
   /** 当前筛选："" = 全部；组名；UNGROUPED_KEY */
   groupFilter: "",
+  /** 状态筛选："" = 全部；error = 未冻结且有错误 */
+  statusFilter: "",
   running: false,
   /** 本次运行中出现过的项目（并发时不止一个） */
   activeNames: new Set(),
@@ -495,6 +501,16 @@ function chip(status) {
   const cls = { ok: "ok", partial: "warn", error: "err", absent: "muted", none: "muted", skipped: "muted", empty: "muted" }[status] || "muted";
   const label = status === "empty" ? "空仓库" : status;
   return '<span class="chip ' + cls + '">' + esc(label) + "</span>";
+}
+
+/**
+ * 未冻结项目是否存在错误：任一阶段状态为 error，或最近一次同步记录了错误。
+ * 待备份（还没同步过）和已冻结项目不算，partial（未完成）也不算错误。
+ */
+function hasProblem(p) {
+  if (p.pending || p.frozen) return false;
+  if (p.errors && p.errors.length > 0) return true;
+  return p.code.status === "error" || p.wiki.status === "error" || p.release.status === "error";
 }
 
 // ---------------------------------------------------------------- 列表
@@ -568,9 +584,11 @@ function rowHtml(p) {
 }
 
 function filteredProjects() {
-  if (!S.groupFilter) return S.projects;
-  if (S.groupFilter === UNGROUPED_KEY) return S.projects.filter((p) => !p.group);
-  return S.projects.filter((p) => p.group === S.groupFilter);
+  let list = S.projects;
+  if (S.groupFilter === UNGROUPED_KEY) list = list.filter((p) => !p.group);
+  else if (S.groupFilter) list = list.filter((p) => p.group === S.groupFilter);
+  if (S.statusFilter === "error") list = list.filter(hasProblem);
+  return list;
 }
 
 function groupHeaderHtml(key, count, folded) {
@@ -607,7 +625,10 @@ function renderTable() {
     return a.localeCompare(b, "zh");
   });
   const parts = [];
-  if (keys.length === 0) parts.push('<tr><td colspan="9" style="color:var(--dim)">暂无项目</td></tr>');
+  if (keys.length === 0) {
+    const filtered = Boolean(S.groupFilter || S.statusFilter);
+    parts.push('<tr><td colspan="9" style="color:var(--dim)">' + (filtered ? "没有符合筛选条件的项目" : "暂无项目") + "</td></tr>");
+  }
   for (const key of keys) {
     const items = byGroup.get(key);
     const folded = S.folded.has(key);
@@ -622,8 +643,13 @@ function renderTable() {
   const backed = S.projects.filter((p) => !p.pending).length;
   const pending = S.projects.length - backed;
   const total = S.projects.reduce((s, p) => s + p.sizeBytes, 0);
+  const problem = S.projects.filter(hasProblem).length;
   const shown = list.length !== S.projects.length ? "，显示 " + list.length + " 个" : "";
-  $("summary").textContent = "共 " + S.projects.length + " 个（已备份 " + backed + (pending ? " / 待备份 " + pending : "") + "）" + shown;
+  $("summary").textContent = "共 " + S.projects.length + " 个（已备份 " + backed + (pending ? " / 待备份 " + pending : "") + "）"
+    + (problem ? " · 未冻结错误 " + problem + " 个" : "") + shown;
+  // 筛选下拉里带实时数量，方便直接看出有没有需要处理的错误
+  const errOpt = document.querySelector('#statusFilter option[value="error"]');
+  if (errOpt) errOpt.textContent = "只看错误（未冻结，共 " + problem + " 个）";
   $("foot").textContent =
     "占用 " + fmtBytes(total) + "　根目录 " + S.root +
     (S.backupDir && S.backupDir !== S.root ? "　备份目录 " + S.backupDir : "");
@@ -1660,6 +1686,7 @@ $("btnSel").onclick = () => run("sync", [...S.selected]);
 $("btnNew").onclick = () => run("new", null, currentGroupParam());
 $("btnVerify").onclick = () => run("verify", null, currentGroupParam());
 $("groupFilter").onchange = (e) => { S.groupFilter = e.target.value; renderTable(); };
+$("statusFilter").onchange = (e) => { S.statusFilter = e.target.value; renderTable(); };
 $("btnStop").onclick = stopRun;
 $("btnRefresh").onclick = loadProjects;
 $("btnStateSync").onclick = () => run("sync-state", null, null);
