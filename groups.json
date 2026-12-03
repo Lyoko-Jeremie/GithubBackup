@@ -280,6 +280,24 @@
     "github.com/openragee/openrage": "GTA6",
     "github.com/cjh0613/tencent-sensitive-words": "StopWord",
     "github.com/fwwdn/sensitive-stop-words": "StopWord",
-    "github.com/57ing/sensitive-word": "StopWord"
+    "github.com/57ing/sensitive-word": "StopWord",
+    "github.com/enable3d/.github": "enable3d",
+    "github.com/enable3d/ammo-on-nodejs-example": "enable3d",
+    "github.com/enable3d/ammo.js-mozilla": "enable3d",
+    "github.com/enable3d/ammojs-typed": "enable3d",
+    "github.com/enable3d/enable3d": "enable3d",
+    "github.com/enable3d/enable3d-phaser-project-template": "enable3d",
+    "github.com/enable3d/enable3d.github.io": "enable3d",
+    "github.com/enable3d/physx-js-webidl": "enable3d",
+    "github.com/enable3d/simple-starter": "enable3d",
+    "github.com/enable3d/three-to-movie": "enable3d",
+    "github.com/enable3d/threejs-ammojs-webpack-example": "enable3d",
+    "github.com/prestomation/physx": "enable3d",
+    "github.com/ashconnell/physx-js": "enable3d",
+    "github.com/renjianfeng/f18flightsimulator-ammojs": "enable3d",
+    "github.com/kripken/ammo.js": "enable3d",
+    "github.com/giniedp/ammojs-typed": "enable3d",
+    "github.com/emscripten-core/emscripten": "enable3d",
+    "github.com/bulletphysics/bullet3": "enable3d"
   }
 }
