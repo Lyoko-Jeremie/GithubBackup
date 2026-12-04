@@ -249,12 +249,84 @@ function prepareCloneTarget(dir: string): void {
   throw new Error(`目标目录已存在且非空：${dir}（如确认可重建，请先手动移走）`);
 }
 
-/** 初始化空仓库并绑定 origin（不下载对象） */
-async function initRepo(repoDir: string, cloneUrl: string): Promise<void> {
+type ObjectFormat = "sha1" | "sha256";
+
+/**
+ * 探测远端仓库的对象哈希格式。
+ *
+ * git 的 ls-remote 只给出 ref 的哈希，长度即对象格式：sha1=40 位，sha256=64 位。
+ * 网络失败或远端为空（没有任何 ref）时无法判断，返回 null（调用方按默认 sha1 走）。
+ */
+async function detectRemoteObjectFormat(
+  url: string,
+  token: string | null,
+  tokenHosts?: string[],
+): Promise<ObjectFormat | null> {
+  const r = await git(["ls-remote", url], { token, tokenHosts });
+  if (r.code !== 0) return null;
+  for (const line of r.stdout.split(/\r?\n/)) {
+    // 输出格式：<sha>\t<ref>；peeled tag 的 ^{} 行同样适用
+    const m = /^([0-9a-f]{40}|[0-9a-f]{64})[ \t]/.exec(line);
+    if (m) return m[1].length === 64 ? "sha256" : "sha1";
+  }
+  return null;
+}
+
+/** 本地仓库当前的对象格式（git < 2.29 没有该命令时按 sha1 处理） */
+async function repoObjectFormat(repoDir: string): Promise<ObjectFormat> {
+  const r = await git(["rev-parse", "--show-object-format"], { cwd: repoDir });
+  return r.code === 0 && r.stdout.trim() === "sha256" ? "sha256" : "sha1";
+}
+
+/** 按指定对象格式初始化空仓库并绑定 origin（不下载对象） */
+async function initRepoWithFormat(repoDir: string, cloneUrl: string, format: ObjectFormat): Promise<void> {
   mkdirSync(repoDir, { recursive: true });
-  assertOk(await git(["init", "-q"], { cwd: repoDir }), "git init");
+  const args = ["init", "-q"];
+  if (format === "sha256") args.push("--object-format=sha256");
+  assertOk(await git(args, { cwd: repoDir }), "git init");
   assertOk(await git(["remote", "add", "origin", cloneUrl], { cwd: repoDir }), "git remote add origin");
   await git(["config", "remote.origin.fetch", HEAD_REFSPEC], { cwd: repoDir });
+}
+
+/**
+ * 初始化空仓库并绑定 origin（不下载对象）。
+ *
+ * 注意：git init 默认固定为 sha1，而 git clone 会自动跟随远端的对象格式。
+ * 对 SHA-256 仓库（GitHub 新仓库可选）若按 sha1 init，第一次 fetch 就会
+ * 直接报 "mismatched algorithms: client sha1; server sha256"，重试也不会成功。
+ * 因此这里先探测远端 ref 的哈希长度再决定 init 参数；探测失败按 sha1 走，
+ * 后续 fetch 阶段仍有兜底重建（见 fetchProgressive 的 !hasRefs 分支）。
+ */
+async function initRepo(
+  repoDir: string,
+  cloneUrl: string,
+  opts: { token?: string | null; tokenHosts?: string[] } = {},
+): Promise<void> {
+  const format = (await detectRemoteObjectFormat(cloneUrl, opts.token ?? null, opts.tokenHosts)) ?? "sha1";
+  if (format === "sha256") log.info("远端仓库使用 SHA-256 对象格式，按 sha256 初始化本地仓库");
+  await initRepoWithFormat(repoDir, cloneUrl, format);
+}
+
+/**
+ * 本地空仓库与远端对象格式不一致时原地重建 .git。
+ * 只允许在没有任何引用/提交时执行；已有备份对象时拒绝，避免静默丢数据。
+ */
+async function rebuildRepoWithFormat(repoDir: string, format: ObjectFormat): Promise<void> {
+  const originRes = await git(["remote", "get-url", "origin"], { cwd: repoDir });
+  const origin = originRes.code === 0 ? originRes.stdout.trim() : "";
+  if (!origin) throw new Error("对象格式不一致，且无法读取 origin 地址，不能自动重建仓库");
+  const refs = await git(["for-each-ref", "--format=%(refname)"], { cwd: repoDir });
+  const refCount = refs.code === 0 ? refs.stdout.split(/\r?\n/).filter((v) => v.trim()).length : 0;
+  const commits = await countCommits(repoDir);
+  if (refCount > 0 || commits > 0) {
+    throw new Error(
+      `本地仓库已有 ${refCount} 个引用/${commits} 个提交，但对象格式与远端（${format}）不一致；` +
+        "无法自动转换，请手动移走该仓库的 .git 后重试",
+    );
+  }
+  log.warn(`本地仓库为空但对象格式与远端不一致，按 ${format} 重建 .git…`);
+  rmSync(join(repoDir, ".git"), { recursive: true, force: true });
+  await initRepoWithFormat(repoDir, origin, format);
 }
 
 /** 复用已存在的 origin；URL 变化时更新 */
@@ -286,7 +358,7 @@ export async function cloneRepo(
     log.info("检测到上次未完成的仓库，复用已下载对象继续（不再重新 clone）");
     await ensureOrigin(repoDir, cloneUrl);
   } else {
-    await initRepo(repoDir, cloneUrl);
+    await initRepo(repoDir, cloneUrl, { token: opts.token ?? null, tokenHosts: opts.tokenHosts });
   }
   await fetchProgressive(repoDir, opts);
 }
@@ -572,7 +644,7 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
     return r;
   };
 
-  const hasRefs = await hasRemoteRefs(repoDir);
+  let hasRefs = await hasRemoteRefs(repoDir);
   // 被强杀/断网时 git 会留下 tmp_pack_*，既占空间又可能干扰后续 fetch；先清掉陈旧的
   cleanupTmpPacks(repoDir);
   // 空仓库（远程没有任何 refs）：git fetch 会静默 exit 1，重试也不会成功。
@@ -580,6 +652,16 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
   if (!hasRefs) {
     const remoteRefs = await listRemoteRefs(repoDir, ctx.token, opts.tokenHosts);
     if (remoteRefs !== null && remoteRefs.size === 0) throw new EmptyRepositoryError();
+    // 远端是 SHA-256 仓库、本地却仍按 sha1 建的空仓库（旧版本 init 未探测格式，
+    // 或探测时网络失败）：fetch 会直接报 "mismatched algorithms"，重试毫无意义。
+    // 此时本地没有任何引用/提交，重建 .git 是安全的；若有对象则 rebuild 会抛错。
+    if (remoteRefs !== null && remoteRefs.size > 0) {
+      const remoteFormat: ObjectFormat = [...remoteRefs.values()][0].length === 64 ? "sha256" : "sha1";
+      if (remoteFormat !== (await repoObjectFormat(repoDir))) {
+        await rebuildRepoWithFormat(repoDir, remoteFormat);
+        hasRefs = await hasRemoteRefs(repoDir);
+      }
+    }
   }
   const shallow = await isShallowRepo(repoDir);
   const promisor = await hasPromisor(repoDir);
