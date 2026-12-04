@@ -298,6 +298,19 @@
     "github.com/kripken/ammo.js": "enable3d",
     "github.com/giniedp/ammojs-typed": "enable3d",
     "github.com/emscripten-core/emscripten": "enable3d",
-    "github.com/bulletphysics/bullet3": "enable3d"
+    "github.com/bulletphysics/bullet3": "enable3d",
+    "gitlab.com/ahmet-dedeler/percy6stars": "GTA6",
+    "github.com/emscripten-core/bazel-central-registry": "enable3d",
+    "github.com/emscripten-core/emscripten-ci": "enable3d",
+    "github.com/emscripten-core/emscripten-fastcomp": "enable3d",
+    "github.com/emscripten-core/emscripten-fastcomp-clang": "enable3d",
+    "github.com/emscripten-core/emsdk": "enable3d",
+    "github.com/emscripten-core/emsdk-arm64-build-infra": "enable3d",
+    "github.com/emscripten-core/llvm-project": "enable3d",
+    "github.com/emscripten-core/musl": "enable3d",
+    "github.com/emscripten-core/posixtestsuite": "enable3d",
+    "github.com/emscripten-core/setup-emsdk": "enable3d",
+    "github.com/emscripten-core/terser": "enable3d",
+    "git.gtahub.st/github/codefloe.com--trustno1--darner": "GTA6"
   }
 }

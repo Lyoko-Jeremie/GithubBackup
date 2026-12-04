@@ -326,3 +326,16 @@ kripken/ammo.js
 giniedp/ammojs-typed
 emscripten-core/emscripten
 bulletphysics/bullet3
+https://gitlab.com/Ahmet-Dedeler/Percy6Stars
+emscripten-core/bazel-central-registry
+emscripten-core/emscripten-ci
+emscripten-core/emscripten-fastcomp
+emscripten-core/emscripten-fastcomp-clang
+emscripten-core/emsdk
+emscripten-core/emsdk-arm64-build-infra
+emscripten-core/llvm-project
+emscripten-core/musl
+emscripten-core/posixtestsuite
+emscripten-core/setup-emsdk
+emscripten-core/terser
+https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner.git
