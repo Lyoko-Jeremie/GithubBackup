@@ -315,7 +315,6 @@
     "github.com/mrdoob/three.js": "enable3d",
     "github.com/mrdoob/stats.js": "enable3d",
     "github.com/androtim/minivi-launcher": "GTA6",
-    "github.com/eternapeptix/ink": "GTA6",
     "github.com/hubs-foundation/ammo.js": "enable3d"
   }
 }

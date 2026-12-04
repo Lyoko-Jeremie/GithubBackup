@@ -385,6 +385,16 @@ async function syncOne(
           meta = canonicalMeta;
         } else if (!meta) {
           projectDir = canonical;
+        } else if (renamed && meta.id.number !== null && meta.id.number === repoInfo.id) {
+          // 同一仓库改名后首次同步（规范目录尚不存在）：把旧目录迁到规范名，
+          // 避免下次按 repos.txt 新条目重新 clone，造成同一仓库两份备份。
+          if (cfg.dryRun) {
+            log.info(`[dry-run] 将把备份目录 ${basename(projectDir)} 迁移为 ${basename(canonical)}`);
+          } else {
+            moveProjectDir(projectDir, canonical);
+            log.ok(`仓库已改名为 ${canonicalOwner}/${canonicalName}，备份目录已迁移为 ${basename(canonical)}`);
+          }
+          projectDir = canonical;
         } else {
           log.warn(`目录名与远程大小写不一致，保留现有目录：${projectDir}`);
         }
