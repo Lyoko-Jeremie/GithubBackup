@@ -294,7 +294,7 @@ n-romanovich/NVIctory
 saltdam36/VIctibard
 PlutonusDev/OpenEra
 baummarder/xHoly
-EternaPeptix/ink
+EternaPeptix/ink-box
 RedLightDOWN/VIvidia
 tiadiff/VIctory-NVIDIA-LowStutter
 crbns/victory-tapin
@@ -339,3 +339,6 @@ emscripten-core/posixtestsuite
 emscripten-core/setup-emsdk
 emscripten-core/terser
 https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner.git
+mrdoob/three.js
+mrdoob/stats.js
+Androtim/MiniVI-Launcher

@@ -265,7 +265,6 @@
     "github.com/saltdam36/victibard": "GTA6",
     "github.com/plutonusdev/openera": "GTA6",
     "github.com/baummarder/xholy": "GTA6",
-    "github.com/eternapeptix/ink": "GTA6",
     "github.com/redlightdown/vividia": "GTA6",
     "github.com/tiadiff/victory-nvidia-lowstutter": "GTA6",
     "github.com/crbns/victory-tapin": "GTA6",
@@ -311,6 +310,11 @@
     "github.com/emscripten-core/posixtestsuite": "enable3d",
     "github.com/emscripten-core/setup-emsdk": "enable3d",
     "github.com/emscripten-core/terser": "enable3d",
-    "git.gtahub.st/github/codefloe.com--trustno1--darner": "GTA6"
+    "git.gtahub.st/github/codefloe.com--trustno1--darner": "GTA6",
+    "github.com/eternapeptix/ink-box": "GTA6",
+    "github.com/mrdoob/three.js": "enable3d",
+    "github.com/mrdoob/stats.js": "enable3d",
+    "github.com/androtim/minivi-launcher": "GTA6",
+    "github.com/eternapeptix/ink": "GTA6"
   }
 }
