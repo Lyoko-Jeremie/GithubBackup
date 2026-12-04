@@ -613,6 +613,16 @@ export async function fetchProgressive(repoDir: string, opts: FetchOptions): Pro
   // 不做分批 deepen、不按 blob 分档。单次大传输中途无法停，因此时间预算不生效；
   // 弱网下可能断流，失败由 git 自身重试（或下次运行重新拉）。
   if (opts.progressive === false) {
+    // 仓库已完整时，关闭渐进式也应像普通 git 仓库一样只做增量更新。
+    // --refetch 不做公共提交协商（re-fetch without negotiating common commits），
+    // 若每次都走它，即使远程没有更新也会把全部对象重下一遍。
+    if (!shallow && saved?.phase === "done") {
+      const args = ["--tags", "--force", "--progress", ...(promisor ? ["--no-filter"] : []), "origin"];
+      log.info("仓库已完整，按普通增量方式更新（关闭渐进式不影响已完成仓库的增量拉取）…");
+      const r = await fetchAndNote(args, "更新仓库", true);
+      assertOk(r, "git fetch");
+      return;
+    }
     log.info(
       `一次性全量拉取（已关闭渐进式${shallow ? "，解除浅克隆" : ""}${promisor ? "，补全全部 blob" : ""}；本次不受时间预算限制）…`,
     );
