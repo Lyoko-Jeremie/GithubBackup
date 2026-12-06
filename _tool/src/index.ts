@@ -347,12 +347,18 @@ async function syncOne(
             const newLabel = `${canonicalOwner}/${canonicalName}`;
             const newKey = sourceKey({ host: "github.com", path: newLabel });
             const reposTargets = parseReposFile(cfg.reposFile);
-            const hasNew = reposTargets.some((t) => sourceKey(t) === newKey);
+            // 清单或状态库里已有新名字的条目：让新条目负责同步，本条目跳过。
+            // 否则两个 target 会同时处理同一个目录（旧条目经改名重定向后也指向它），
+            // 并发写 meta.json 曾导致 rename ENOENT 且 meta.json 被删。
+            const hasNew =
+              reposTargets.some((t) => sourceKey(t) === newKey) || store.has(newKey);
             const hasOld = reposTargets.some((t) => sourceKey(t) === sourceKey(target));
             if (hasNew) {
+              // 状态库里的旧 key 行已指向被接管的目录，删掉避免下次又被当成独立目标
+              if (sourceKey(target) !== newKey) store.remove(sourceKey(target));
               log.warn(
                 `仓库已改名为 ${newLabel}，备份由新条目 ${newLabel}（目录 ${basename(canonical)}）继续；` +
-                  `本条目与清单中的新条目重复，本次跳过。旧目录 ${basename(projectDir)} 不会自动删除`,
+                  `本条目与清单或状态库中的新条目重复，本次跳过。旧目录 ${basename(projectDir)} 不会自动删除`,
               );
               return {
                 ...result,

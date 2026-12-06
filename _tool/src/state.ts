@@ -332,6 +332,14 @@ export class StateStore {
     return row?.n ?? 0;
   }
 
+  /** 状态库里是否已有该项目（改名重定向时用来判断新 key 是否另有任务在跟进） */
+  has(key: string): boolean {
+    const row = this.db.query("SELECT 1 AS x FROM projects WHERE key = ?").get(key) as
+      | { x: number }
+      | null;
+    return row !== null;
+  }
+
   rows(): StateRow[] {
     const records = this.db
       .query("SELECT data FROM projects ORDER BY name COLLATE NOCASE")

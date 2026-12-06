@@ -3,7 +3,15 @@
  * meta.json 是唯一真相：脚本靠它判断项目是否已备份、上次同步到哪。
  */
 
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, join } from "node:path";
 import type { GhRepo } from "./github.ts";
 import { hostFromGitUrl, parseSource, sourceKey } from "./source.ts";
@@ -61,22 +69,68 @@ function normalizeMeta(m: ProjectMeta): ProjectMeta {
 }
 
 export function writeMeta(projectDir: string, meta: ProjectMeta): void {
-  const file = metaPath(projectDir);
-  const tmp = `${file}.tmp`;
-  const text = JSON.stringify(meta, null, 2) + "\n";
-  Bun.write(tmp, text);
-  // Windows 上 rename 不能覆盖已存在文件，先删再改名
-  rmSync(file, { force: true });
-  renameSync(tmp, file);
+  writeTextAtomic(metaPath(projectDir), JSON.stringify(meta, null, 2) + "\n");
 }
 
 export async function writeMetaAsync(projectDir: string, meta: ProjectMeta): Promise<void> {
-  const file = metaPath(projectDir);
-  const tmp = `${file}.tmp`;
-  const text = JSON.stringify(meta, null, 2) + "\n";
-  await Bun.write(tmp, text);
-  rmSync(file, { force: true });
-  renameSync(tmp, file);
+  // 写盘是同步原子替换；保留 async 签名给现有 await 调用点
+  writeMeta(projectDir, meta);
+}
+
+/**
+ * 原子写文本文件：先写同目录唯一临时文件，再替换目标。
+ *
+ * - 临时文件名带 pid + 随机串：多个进程/任务同时写同一目标时各写各的临时文件，
+ *   不会互抢。旧实现固定用 `<file>.tmp`，并发时一个写者的 rename 会把另一个
+ *   写者的临时文件移走，另一个随后 rename 报 ENOENT。
+ * - 绝不「先删目标再改名」：替换失败时目标必须保持可用。旧实现先 rmSync(file)
+ *   再 renameSync，rename 一旦失败（被占用/临时文件已被并发写者移走）meta.json
+ *   就永久丢失。这里先用 rename 原位替换（Windows 上 libuv 用
+ *   MOVEFILE_REPLACE_EXISTING，可覆盖），只有被占用等异常才退回
+ *   「备份 → 删除 → 改名」，且任一步失败都会用备份把目标恢复回去。
+ */
+export function writeTextAtomic(file: string, text: string): void {
+  const tmp = `${file}.${process.pid}-${Math.random().toString(36).slice(2, 10)}.tmp`;
+  try {
+    writeFileSync(tmp, text, "utf8");
+    replaceFileAtomic(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/** 用 src 替换 dst，任何失败都不让 dst 消失 */
+function replaceFileAtomic(src: string, dst: string): void {
+  try {
+    renameSync(src, dst);
+    return;
+  } catch {
+    /* 目标被占用（杀软/编辑器/索引器）时走下面的兜底 */
+  }
+  const backup = `${dst}.bak`;
+  const hadTarget = existsSync(dst);
+  if (hadTarget) {
+    try {
+      copyFileSync(dst, backup);
+    } catch (err) {
+      throw new Error(
+        `写入 ${dst} 失败（无法备份原文件）：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  try {
+    rmSync(dst, { force: true });
+    renameSync(src, dst);
+  } catch (err) {
+    // 回滚：目标缺失时用备份恢复，避免留下「目标没了」的中间态
+    try {
+      if (hadTarget && !existsSync(dst)) copyFileSync(backup, dst);
+    } catch {
+      /* 恢复失败时保留 .bak 供人工处理 */
+    }
+    throw err instanceof Error ? err : new Error(`写入 ${dst} 失败：${String(err)}`);
+  }
+  if (hadTarget) rmSync(backup, { force: true });
 }
 
 export function defaultMeta(target: Target, info?: GhRepo): ProjectMeta {
@@ -279,11 +333,7 @@ export function replaceReposEntry(file: string, oldKey: string, newLine: string)
   }
   if (!replaced) return false;
   const text = out.join(crlf ? "\r\n" : "\n");
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, text, "utf8");
-  // Windows 上 rename 不能覆盖已存在文件，先删再改名
-  rmSync(file, { force: true });
-  renameSync(tmp, file);
+  writeTextAtomic(file, text);
   return true;
 }
 

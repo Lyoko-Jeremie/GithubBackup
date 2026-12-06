@@ -247,7 +247,6 @@
     "github.com/kry-vex-gta/xbox-inspector": "GTA6",
     "github.com/nineforge0/forge9": "GTA6",
     "github.com/theobiet/openvi": "GTA6",
-    "github.com/linox-idk/lnx-victory": "GTA6",
     "github.com/gabrieelduart/gabegta6": "GTA6",
     "github.com/bolado-dev/mandy-port": "GTA6",
     "github.com/bulkynomad/scarlettedge": "GTA6",
@@ -318,6 +317,7 @@
     "github.com/hubs-foundation/ammo.js": "enable3d",
     "github.com/reterrydavis/revictory": "GTA6",
     "github.com/luannzin/port-gellhorn": "GTA6",
-    "github.com/matyejsr/xcl-ultimate": "GTA6"
+    "github.com/matyejsr/xcl-ultimate": "GTA6",
+    "github.com/linox-idk/lnx-xsp": "GTA6"
   }
 }

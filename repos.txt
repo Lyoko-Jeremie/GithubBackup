@@ -275,7 +275,7 @@ sub-north/xbox-hle-lab
 kry-vex-gta/XBOX-Inspector
 nineforge0/forge9
 TheoBIET/OpenVI
-Linox-IDK/LNX-victory
+Linox-IDK/LNX-xsp
 GabrieelDuart/GabeGTA6
 bolado-dev/mandy-port
 bulkynomad/ScarlettEdge

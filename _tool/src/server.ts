@@ -19,10 +19,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  renameSync,
-  rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { resolveToken } from "./config.ts";
@@ -41,7 +38,7 @@ import {
 import { inspectGitHistory, type GitHistoryInfo } from "./git.ts";
 import { loadFrozenSafe } from "./frozen.ts";
 import { GitHub, type GhRepo } from "./github.ts";
-import { findProjectDirsAny, parseReposFile, readMeta } from "./meta.ts";
+import { findProjectDirsAny, parseReposFile, readMeta, writeTextAtomic } from "./meta.ts";
 import { isInside } from "./paths.ts";
 import { resolveBackupDir } from "./config.ts";
 import { parseOwnerRef, parseSource, sourceKey, sourceLabel, type SourceRef } from "./source.ts";
@@ -493,10 +490,7 @@ function saveReposText(text: string): { ok: true } | { ok: false; error: string 
   const bad = validateReposText(text);
   if (bad.length > 0) return { ok: false, error: `有 ${bad.length} 行格式不对：\n${bad.join("\n")}` };
   try {
-    const tmp = `${REPOS_FILE}.tmp`;
-    Bun.write(tmp, text.endsWith("\n") ? text : `${text}\n`);
-    rmSync(REPOS_FILE, { force: true });
-    renameSync(tmp, REPOS_FILE);
+    writeTextAtomic(REPOS_FILE, text.endsWith("\n") ? text : `${text}\n`);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -737,10 +731,7 @@ function appendReposLines(lines: string[]): void {
   let text = current;
   if (text && !text.endsWith("\n")) text += eol;
   text += lines.join(eol) + eol;
-  const tmp = `${REPOS_FILE}.tmp`;
-  writeFileSync(tmp, text, "utf8");
-  rmSync(REPOS_FILE, { force: true });
-  renameSync(tmp, REPOS_FILE);
+  writeTextAtomic(REPOS_FILE, text);
 }
 
 // ---------------------------------------------------------------- README 预览

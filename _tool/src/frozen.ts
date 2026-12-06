@@ -8,8 +8,9 @@
  * key 用 sourceKey()（<host>/<path> 小写），与分组保持一致。
  */
 
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeTextAtomic } from "./meta.ts";
 
 export const FROZEN_FILENAME = "frozen.json";
 
@@ -80,12 +81,7 @@ function normalizeFrozen(data: unknown, file: string): FrozenFile {
 
 export function writeFrozen(rootDir: string, frozen: FrozenFile): void {
   const file = frozenPath(rootDir);
-  const tmp = `${file}.tmp`;
-  const text = JSON.stringify(frozen, null, 2) + "\n";
-  writeFileSync(tmp, text, "utf8");
-  // Windows 上 rename 不能覆盖已存在文件，先删再改名
-  rmSync(file, { force: true });
-  renameSync(tmp, file);
+  writeTextAtomic(file, JSON.stringify(frozen, null, 2) + "\n");
 }
 
 /** 项目改名后迁移冻结记录（新 key 已有记录时保留新记录，只清旧 key）。返回是否改动。 */

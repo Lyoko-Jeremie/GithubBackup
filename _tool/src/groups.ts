@@ -6,8 +6,9 @@
  * 条目也能先归组。key 用 sourceKey()（<host>/<path> 小写），删除清单行不影响归属。
  */
 
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeTextAtomic } from "./meta.ts";
 
 export const GROUPS_FILENAME = "groups.json";
 /** 保留显示名：内部用 null 表示未分组，不允许创建同名分组 */
@@ -72,12 +73,7 @@ function normalizeGroups(data: unknown, file: string): GroupsFile {
 
 export function writeGroups(rootDir: string, groups: GroupsFile): void {
   const file = groupsPath(rootDir);
-  const tmp = `${file}.tmp`;
-  const text = JSON.stringify(groups, null, 2) + "\n";
-  writeFileSync(tmp, text, "utf8");
-  // Windows 上 rename 不能覆盖已存在文件，先删再改名
-  rmSync(file, { force: true });
-  renameSync(tmp, file);
+  writeTextAtomic(file, JSON.stringify(groups, null, 2) + "\n");
 }
 
 /** 组名规范化：去首尾空白、折叠内部空白；空/超长/控制字符/保留名返回 null */
